@@ -82,7 +82,8 @@ enum RefusedBinding {
     Forwarded,
     /// `ssh` was logging in to a host whose key could not be checked here.
     /// Only `ssh` is on such a connection, so it signs as an unbound one
-    /// does — but an approval is not remembered for a host nobody named.
+    /// does — with a prompt that says so, and an approval that is not
+    /// remembered: `ConfirmContext::unchecked_host`.
     Direct,
 }
 
@@ -474,19 +475,18 @@ impl LpassAgent {
             user: user.clone(),
             namespace: namespace.clone(),
             unverified_destination,
+            // only a direct login's refusal gets this far
+            unchecked_host: self.refused_binding.is_some(),
             ..ConfirmContext::new(entry, self.peer, bindings)
         };
         // Past the first hop, a host the request does not name is the
         // forwarded side's claim: an approval for it is not remembered, or
         // whoever made the claim could reuse it for a session of their
         // choosing — unless the config says to anyway.
-        // Nor is one for a connection whose binding was refused: the host it
-        // is for is one nobody could name.
         let ask = |ctx: &ConfirmContext| {
-            (self.refused_binding.is_none()
-                && (!unverified_destination || self.approvals.remembers_unverified()))
-            .then(|| crate::confirm::approval_question(ctx))
-            .flatten()
+            (!unverified_destination || self.approvals.remembers_unverified())
+                .then(|| crate::confirm::approval_question(ctx))
+                .flatten()
         };
         let mut ctx = describe(bindings);
         let mut question = ask(&ctx);
@@ -2704,11 +2704,11 @@ mod tests {
         // `ssh` logging in to a host whose key cannot be checked here: only
         // `ssh` is on this connection, so it is served — as an unbound one,
         // naming no host, and with nothing remembered for a host nobody named.
-        let asked = Arc::new(CountingConfirmer::default());
+        let confirmer = Arc::new(RecordingConfirmer::default());
         let mut agent = agent_over(
             Arc::new(MockLpass::logged_in().with_ed25519("1")),
             "[[keys]]\nid = \"1\"",
-            asked.clone(),
+            confirmer.clone(),
             Arc::new(NoPrompt),
         )
         .await
@@ -2735,7 +2735,21 @@ mod tests {
                 .unwrap();
             assert_matches!(response, Response::SignResponse(_));
         }
-        assert_eq!(*asked.0.lock().unwrap(), 2, "asked both times");
+        // asked both times, and told why no host is named
+        let prompts = confirmer.0.lock().unwrap().clone();
+        assert_eq!(prompts.len(), 2);
+        for prompt in &prompts {
+            assert!(
+                prompt.contains(
+                    "\nDestination: unknown — the host the client named could not be checked here\n"
+                ),
+                "{prompt}"
+            );
+            assert!(
+                !prompt.contains("\nAllow is remembered until the vault locks."),
+                "{prompt}"
+            );
+        }
 
         // and it stays unbound: nothing binds after a refusal
         let response = agent

@@ -28,9 +28,9 @@ pub const fn can_sign(algorithm: &Algorithm) -> bool {
         algorithm,
         Algorithm::Ed25519
             | Algorithm::Rsa { .. }
-            // only the curves Cargo.toml enables: a P-521 key parses, but
-            // signing it would fail after we had already prompted and
-            // fetched the private key
+            // P-521 is built in to verify a host's key in a session binding,
+            // and that is all it is here for: nothing signs with one, so a
+            // vault key on that curve is not offered
             | Algorithm::Ecdsa {
                 curve: EcdsaCurve::NistP256 | EcdsaCurve::NistP384
             }
@@ -614,7 +614,7 @@ mod tests {
         assert!(can_sign(&Algorithm::Ecdsa {
             curve: EcdsaCurve::NistP384
         }));
-        // built without the p521 feature: parses, but could never sign
+        // verified for a host's key, never served
         assert!(!can_sign(&Algorithm::Ecdsa {
             curve: EcdsaCurve::NistP521
         }));
@@ -722,6 +722,18 @@ mod tests {
         assert_eq!(
             bound_through_a_certificate(ECDSA),
             "SHA256:9iIC/vxUqwaOV0iLTOZHMghGwURc7yLbiHyqKAWqwF4"
+        );
+    }
+
+    #[test]
+    fn a_p521_host_key_binds() {
+        // A curve no key is served on, and one a host may well present.
+        let host = PrivateKey::from_openssh(ECDSA_P521).unwrap();
+        let signature = host.try_sign(b"session").unwrap();
+        let key = bound(&host.public_key().to_bytes().unwrap(), &signature).unwrap();
+        assert_eq!(
+            key.fingerprint(ssh_key::HashAlg::Sha256).to_string(),
+            "SHA256:PQomQr+Va3I0sI5hnAWHLKwk4LyzysbUtXK6EMbVCLE"
         );
     }
 

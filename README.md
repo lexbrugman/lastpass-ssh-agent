@@ -50,8 +50,9 @@ What this agent **guarantees**:
   connection at all. (One refused after another was accepted changes nothing:
   the connection stays bound where it was.) When it was for your own login — a
   host with an RSA key under 2048 or over 4096 bits, say, which the agent
-  cannot check — the request is signed as one that names no host, its approval
-  is not remembered, and nothing binds afterwards. On a bound
+  cannot check — the request is signed as one that names no host, the prompt
+  says its destination is unknown because that key could not be checked, its approval is not remembered,
+  and nothing binds afterwards. On a bound
   connection only a user-authentication request for the session bound last is
   signed — a binding is a host's signature over a session id and nothing else,
   replayable by anyone who has connected to that host, so what is signed has

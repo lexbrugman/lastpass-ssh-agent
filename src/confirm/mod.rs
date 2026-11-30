@@ -38,6 +38,12 @@ pub struct ConfirmContext {
     /// server, so the last binding is the forwarded side's word and nothing
     /// in what gets signed holds it to that host. See `signing::Userauth`.
     pub unverified_destination: bool,
+    /// The client did say where it was signing in, with a host key that could
+    /// not be checked here, so the connection is unbound and what is signed
+    /// over it is held to nothing. The prompt says the destination is unknown
+    /// and why, since "not stated" would be untrue — and the answer is never
+    /// remembered: it would be for a host nobody could name.
+    pub unchecked_host: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -93,6 +99,7 @@ impl ConfirmContext {
             namespace: None,
             remembered: false,
             unverified_destination: false,
+            unchecked_host: false,
         }
     }
 }
@@ -321,7 +328,11 @@ pub fn describe_request(ctx: &ConfirmContext) -> String {
     // tool, or OpenSSH before 8.9) could be signing in anywhere, and a blank
     // reads as nothing to report.
     if ctx.bindings.is_empty() && ctx.namespace.is_none() {
-        text.push_str("\nDestination: not stated by the client");
+        text.push_str(if ctx.unchecked_host {
+            "\nDestination: unknown — the host the client named could not be checked here"
+        } else {
+            "\nDestination: not stated by the client"
+        });
     }
     // Who is asking ahead of the way there: a forwarded peer decides how
     // long that is, and this is the line a request from somewhere unexpected
@@ -387,6 +398,9 @@ pub fn describe_request(ctx: &ConfirmContext) -> String {
 /// "whatever runs as this uid" would answer for every process, so such a
 /// request is asked every time.
 ///
+/// Nor is there one for a host whose key could not be checked: nothing names
+/// it, so the answer would be for any host that key-less description fits.
+///
 /// An unverified destination is a different question from the same hosts
 /// verified, as it is a different prompt. Whether it is remembered at all is
 /// the caller's to decide.
@@ -398,6 +412,9 @@ pub fn approval_question(ctx: &ConfirmContext) -> Option<String> {
     // a process named for the separator make two ancestries read as one.
     const SEP: char = '\x1f';
     const FIELD: char = '\x1e';
+    if ctx.unchecked_host {
+        return None;
+    }
     let peer = ctx.peer?;
     let requester = ctx.requester.as_ref()?;
     // Each hop by its fingerprint and by the name the prompt shows for it: the
@@ -783,6 +800,36 @@ mod tests {
              SHA256:0WfFJFesqXKxE3C4SGTzZ/+mb3AzYvhjoxgKemT4FQw"
         );
         assert!(!needs_caution(&from_peer(None)));
+    }
+
+    #[test]
+    fn a_host_whose_key_could_not_be_checked_is_not_called_unstated() {
+        // The client did say; what it said could not be verified. And with
+        // no host to file it under, the answer is asked for every time.
+        let unchecked = ConfirmContext {
+            unchecked_host: true,
+            ..from_peer(Some(PeerInfo {
+                pid: Some(std::process::id().cast_signed()),
+                uid: 501,
+            }))
+        };
+        let text = describe_request(&unchecked);
+        assert!(
+            text.starts_with(
+                "Allow an SSH signature?\n\nKey: ctx key\n\
+                 Destination: unknown — the host the client named could not be checked here\nFrom: "
+            ),
+            "{text}"
+        );
+        assert!(!needs_caution(&unchecked));
+        assert_eq!(approval_question(&unchecked), None);
+        assert!(
+            approval_question(&ConfirmContext {
+                unchecked_host: false,
+                ..unchecked
+            })
+            .is_some()
+        );
     }
 
     #[test]
