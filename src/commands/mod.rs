@@ -84,11 +84,10 @@ mod testing {
     /// lookup has somewhere to look.
     pub(super) fn config_with_socket(dir: &Path) -> Config {
         let path = dir.join("config.toml");
-        std::fs::write(
+        crate::testutil::fixtures::write_config(
             &path,
             format!("socket = \"{}/agent.sock\"\n", dir.display()),
-        )
-        .unwrap();
+        );
         Config::load_or_default(&path).unwrap()
     }
 

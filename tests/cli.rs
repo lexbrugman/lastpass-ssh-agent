@@ -48,15 +48,14 @@ fn setup(lpass_body: &str, config_extra: &str) -> Setup {
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let lpass = fake_lpass(dir.path(), lpass_body);
     let config = dir.path().join("config.toml");
-    std::fs::write(
+    fixtures::write_config(
         &config,
         format!(
             "socket = \"{}/agent.sock\"\nlpass_path = \"{}\"\n{config_extra}",
             dir.path().display(),
             lpass.display()
         ),
-    )
-    .unwrap();
+    );
     Setup { dir, config }
 }
 
@@ -85,7 +84,7 @@ fn asking_setup(lpass_body: &str, config_extra: &str, answer: &str) -> Setup {
         std::fs::read_to_string(&s.config).unwrap(),
         toml::Value::String(script.display().to_string())
     );
-    std::fs::write(&s.config, config).unwrap();
+    fixtures::write_config(&s.config, config);
     s
 }
 
@@ -162,7 +161,7 @@ fn list_on_a_fresh_install_creates_the_socket_directory_and_writes_the_file() {
     let fresh = s.dir.path().join("fresh");
     let config = std::fs::read_to_string(&s.config).unwrap();
     let config = regex_replace_socket(&config, &format!("{}/agent.sock", fresh.display()));
-    std::fs::write(&s.config, config).unwrap();
+    fixtures::write_config(&s.config, config);
     assert!(!fresh.exists());
 
     let output = run(&s, &["list"]);
@@ -350,7 +349,7 @@ fn missing_path_variable_means_no_lpass() {
 fn missing_lpass_binary_is_a_clear_error() {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("config.toml");
-    std::fs::write(&config, "lpass_path = \"/nonexistent/lpass\"\n").unwrap();
+    fixtures::write_config(&config, "lpass_path = \"/nonexistent/lpass\"\n");
     let output = Command::new(env!("CARGO_BIN_EXE_lastpass-ssh-agent"))
         .arg("--config")
         .arg(&config)
@@ -461,7 +460,7 @@ fn doctor_reports_pinned_keys_and_socket_problems() {
         &format!("socket = \"{}/agent.sock\"", s.dir.path().display()),
         &format!("socket = \"{}/agent.sock\"", open_dir.display()),
     );
-    std::fs::write(&s.config, config).unwrap();
+    fixtures::write_config(&s.config, config);
 
     let output = run(&s, &["doctor"]);
     assert!(!output.status.success());
@@ -475,7 +474,7 @@ fn doctor_flags_binary_login_and_key_problems() {
     // bogus lpass binary
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("config.toml");
-    std::fs::write(&config, "lpass_path = \"/nonexistent/lpass\"\n").unwrap();
+    fixtures::write_config(&config, "lpass_path = \"/nonexistent/lpass\"\n");
     let output = Command::new(env!("CARGO_BIN_EXE_lastpass-ssh-agent"))
         .arg("--config")
         .arg(&config)
@@ -581,7 +580,7 @@ esac"#,
 #[test]
 fn doctor_with_broken_config_file() {
     let s = setup("exit 0", "");
-    std::fs::write(&s.config, "not = valid = toml").unwrap();
+    fixtures::write_config(&s.config, "not = valid = toml");
     let output = run(&s, &["doctor"]);
     assert!(!output.status.success());
     assert!(stdout(&output).contains("✗ config"));
@@ -618,7 +617,7 @@ fn doctor_rejects_socket_path_without_parent() {
     let s = setup(&healthy_vault_body_owned(), "");
     let config = std::fs::read_to_string(&s.config).unwrap();
     let config = regex_replace_socket(&config, "/");
-    std::fs::write(&s.config, config).unwrap();
+    fixtures::write_config(&s.config, config);
     let output = run(&s, &["doctor"]);
     assert!(!output.status.success());
     assert!(

@@ -23,3 +23,12 @@ pub const ECDSA_P521: &str = include_str!("../fixtures/ecdsa_p521");
 pub const SK_ED25519_PUB: &str = include_str!("../fixtures/sk_ed25519.pub");
 /// Put together by hand from `ECDSA_PUB`'s point: no device ever held it.
 pub const SK_ECDSA_PUB: &str = include_str!("../fixtures/sk_ecdsa.pub");
+
+/// Write a config file as a user would have it: theirs alone to write. Said
+/// outright rather than left to the umask the tests happen to run under,
+/// which decides whether the agent will read it at all.
+pub fn write_config(path: &std::path::Path, toml: impl AsRef<[u8]>) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::write(path, toml).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}

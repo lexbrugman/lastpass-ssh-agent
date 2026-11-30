@@ -238,7 +238,11 @@ no secret fields are touched during discovery).
 
 `~/.config/lastpass-ssh-agent/config.toml` — for pinning specific items
 (the strictest mode: only listed ids are ever served, and startup skips the
-vault scan) or tuning behavior:
+vault scan) or tuning behavior. It names programs the agent runs, one of which
+is fed your master password, so it is held to the rule `ssh` holds its own
+config to: owned by you or by root, and writable by nobody else. One that is
+not is refused at startup, before it is read, and the message says what to do
+about it:
 
 ```toml
 # confirm = "osascript"        # default on macOS; tty | askpass | off

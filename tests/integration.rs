@@ -94,7 +94,7 @@ fn start_agent_with_keys(keys_toml: &str) -> AgentUnderTest {
     let script = write_fake_lpass(dir.path());
     let socket = dir.path().join("agent.sock");
     let config_path = dir.path().join("config.toml");
-    std::fs::write(
+    fixtures::write_config(
         &config_path,
         format!(
             r#"
@@ -105,8 +105,7 @@ lpass_path = "{}"
             socket.display(),
             script.display()
         ),
-    )
-    .unwrap();
+    );
 
     let child = Command::new(env!("CARGO_BIN_EXE_lastpass-ssh-agent"))
         .args(["--config", config_path.to_str().unwrap(), "start"])
@@ -246,15 +245,14 @@ async fn debug_logging_never_dumps_agent_requests() {
     let script = write_fake_lpass(dir.path());
     let socket = dir.path().join("agent.sock");
     let config_path = dir.path().join("config.toml");
-    std::fs::write(
+    fixtures::write_config(
         &config_path,
         format!(
             "socket = \"{}\"\nconfirm = \"off\"\nlpass_path = \"{}\"\n[[keys]]\nid = \"1\"\n",
             socket.display(),
             script.display()
         ),
-    )
-    .unwrap();
+    );
     let stderr_path = dir.path().join("stderr.log");
     let stderr_file = std::fs::File::create(&stderr_path).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_lastpass-ssh-agent"))
@@ -302,15 +300,14 @@ fn start_agent_logging_to_a_file(rust_log: &str) -> (AgentUnderTest, PathBuf) {
     let script = write_fake_lpass(dir.path());
     let socket = dir.path().join("agent.sock");
     let config_path = dir.path().join("config.toml");
-    std::fs::write(
+    fixtures::write_config(
         &config_path,
         format!(
             "socket = \"{}\"\nconfirm = \"off\"\nlpass_path = \"{}\"\n[[keys]]\nid = \"1\"\n",
             socket.display(),
             script.display()
         ),
-    )
-    .unwrap();
+    );
     let log_path = dir.path().join("stderr.log");
     let log = std::fs::File::create(&log_path).unwrap();
     log.set_permissions(std::fs::Permissions::from_mode(0o644))
@@ -440,15 +437,14 @@ async fn routine_traffic_is_not_logged_as_errors() {
     let script = write_fake_lpass(dir.path());
     let socket = dir.path().join("agent.sock");
     let config_path = dir.path().join("config.toml");
-    std::fs::write(
+    fixtures::write_config(
         &config_path,
         format!(
             "socket = \"{}\"\nconfirm = \"off\"\nlpass_path = \"{}\"\n[[keys]]\nid = \"1\"\n",
             socket.display(),
             script.display()
         ),
-    )
-    .unwrap();
+    );
     let stderr_path = dir.path().join("stderr.log");
     let mut child = Command::new(env!("CARGO_BIN_EXE_lastpass-ssh-agent"))
         .args(["--config", config_path.to_str().unwrap(), "start"])
@@ -511,7 +507,7 @@ fn pinned_setup() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let script = write_fake_lpass(dir.path());
     let socket = dir.path().join("agent.sock");
     let config_path = dir.path().join("config.toml");
-    std::fs::write(
+    fixtures::write_config(
         &config_path,
         format!(
             "socket = \"{}\"\nconfirm = \"off\"\nlpass_path = \"{}\"\n\
@@ -519,8 +515,7 @@ fn pinned_setup() -> (tempfile::TempDir, PathBuf, PathBuf) {
             socket.display(),
             script.display()
         ),
-    )
-    .unwrap();
+    );
     (dir, socket, config_path)
 }
 
@@ -592,15 +587,14 @@ async fn a_second_start_with_auto_discovery_needs_no_vault_call_either() {
     let script = write_fake_lpass(dir.path());
     let socket = dir.path().join("agent.sock");
     let config_path = dir.path().join("config.toml");
-    std::fs::write(
+    fixtures::write_config(
         &config_path,
         format!(
             "socket = \"{}\"\nconfirm = \"off\"\nlpass_path = \"{}\"\n",
             socket.display(),
             script.display()
         ),
-    )
-    .unwrap();
+    );
 
     let first = spawn_agent(&config_path, &socket);
     wait_for_socket(&socket, true, "first start never bound the socket");

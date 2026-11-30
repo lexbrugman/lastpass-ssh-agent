@@ -216,6 +216,9 @@ pins. Only an empty field reaches `passphrase_fallback`.
   something else.
 - Validate at load, so a bad config fails at startup instead of at the first
   signature.
+- The file is refused unless it is the user's or root's and nobody else can
+  write it. It names what the agent runs, so whoever can write it runs
+  programs as the user.
 - Per-key overrides mirror the global setting's shape. Note the two differ in
   kind: `confirm` treats the global as a ceiling (global `off` wins over a
   per-key `true`), while `passphrase_fallback` is a plain replacement, because

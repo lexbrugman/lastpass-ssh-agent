@@ -169,6 +169,12 @@ fn socket_dir_from(runtime: Option<PathBuf>, home: Option<PathBuf>) -> Option<Pa
     }
 }
 
+/// The user this process acts as, which is who its files have to belong to.
+pub fn effective_uid() -> u32 {
+    // SAFETY: geteuid cannot fail and touches no memory.
+    unsafe { libc::geteuid() }
+}
+
 pub fn default_socket_path() -> Option<PathBuf> {
     default_socket_dir().map(|d| d.join("agent.sock"))
 }
