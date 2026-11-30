@@ -1,6 +1,6 @@
-//! The two file operations this agent does to its own directory.
+//! The file operations this agent does to its own directory.
 //!
-//! Both are written once here rather than in each caller, because both have a
+//! Written once here rather than in each caller, because two of them have a
 //! detail that is easy to leave out and invisible when you do: a write that is
 //! not atomic can be read half-finished, and an open that trusts a path can
 //! block forever on something that is not a file.

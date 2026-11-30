@@ -206,6 +206,9 @@ impl crate::vaultlock::ScreenLock for SessionScreen {
 
 /// What `CGSessionCopyCurrentDictionary` says about the screen, if it says
 /// anything.
+///
+/// Excluded from coverage: which path it takes is the window server's to
+/// decide. A CI runner has no GUI session, and no test can lock the screen.
 #[cfg(target_os = "macos")]
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn session_dictionary_says_locked() -> Option<bool> {
