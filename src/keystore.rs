@@ -31,11 +31,11 @@ pub enum KeyIssue {
     )]
     TooWide { bits: usize },
 
-    // Rendered by `start` as its own fatal error and by `doctor` as a
-    // finding, so it states the problem and the remedy without predicting
-    // what either command will do. The remedy has to fit both modes: with
-    // [[keys]] pinned the user drops one entry, and under auto-discovery
-    // there is no config listing them to remove from in the first place.
+    // Rendered by `start` as a fatal error and by `doctor` as a finding, so
+    // it states the problem and the remedy without predicting what either
+    // command will do. The remedy has to fit both modes:
+    // with [[keys]] pinned the user drops one entry, and under
+    // auto-discovery there is no entry to drop.
     #[error(
         "same public key as item {other_item} — signing would be ambiguous; \
          keep one and pin it with [[keys]]"
@@ -77,14 +77,13 @@ impl KeyEntry {
     }
 }
 
-/// Public-key blob -> `LastPass` item mapping, built once at startup.
+/// Public-key blob -> `LastPass` item mapping. Never changed once built:
+/// `Served` swaps in a new one.
 #[derive(Debug)]
 pub struct KeyStore {
     entries: Vec<KeyEntry>,
-    /// Whether the vault answered for every item it was asked about. Its
-    /// verdicts — nothing there, nothing this agent can serve — are answers;
-    /// an item it could not be asked about is not, and a set missing one is
-    /// served but never written down, see `remember_if_complete`.
+    /// Whether the vault answered for every item it was asked about;
+    /// `is_verdict` says what counts as an answer.
     complete: bool,
 }
 
@@ -248,8 +247,8 @@ const fn is_verdict(issue: &KeyIssue) -> bool {
 }
 
 /// The usable entries of a scan, and whether the vault answered for every
-/// item. Two outcomes end the scan instead: two items with the same public key,
-/// which would make signing ambiguous, and a vault found shut partway — not a
+/// item. Two outcomes end the scan instead: two items with the same public
+/// key, which `unique` refuses, and a vault found shut partway — not a
 /// fact about one item, and carrying on past it would serve a set quietly
 /// missing a key that a later fetch, reopening the vault, would have had.
 fn gather(inspections: Vec<KeyInspection>) -> Result<(Vec<KeyEntry>, bool)> {
@@ -399,8 +398,6 @@ impl KeyStore {
     /// locked: this is a start or a listing, and the first call that needs the
     /// vault is the one to ask. Items that fail to load are skipped with a
     /// warning — better some keys than none — and an empty result is an error.
-    /// Whether the vault answered for every item is kept, since a set it did
-    /// not is served but not written down.
     pub async fn load(
         client: &dyn LpassClient,
         keys: &[KeyConfig],

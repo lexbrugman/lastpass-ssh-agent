@@ -101,9 +101,9 @@ impl Refresher {
         true
     }
 
-    /// Scan now. Only a complete scan replaces anything; every other outcome
-    /// leaves the served set and the file exactly as they were, and says why at
-    /// debug — a shut vault is routine here, not a fault.
+    /// Scan now. Anything short of a complete scan leaves the served set and
+    /// the file as they were, and says why at debug — a shut vault is routine
+    /// here, not a fault.
     pub async fn refresh_now(&self) {
         let keys =
             match keystore::effective_keys(&self.client, &self.config, Access::Scanning).await {

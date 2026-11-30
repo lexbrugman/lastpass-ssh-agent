@@ -327,7 +327,6 @@ async fn feed(stdin: &mut tokio::process::ChildStdin, password: &[u8]) {
 /// lpass exited before reading its stdin, which a vault already open makes
 /// ordinary: the outcome is in its exit status, not here. Excluded from
 /// coverage: it takes lpass losing a race a test cannot arrange.
-/// (`unwrap_or_else` dictates the by-value signature.)
 #[expect(
     clippy::needless_pass_by_value,
     reason = "unwrap_or_else requires FnOnce(io::Error)"
@@ -348,12 +347,9 @@ const MAX_FIELD_BYTES: usize = 64 * 1024;
 /// and capping it there would break discovery for big vaults.
 const MAX_LISTING_BYTES: usize = 16 * 1024 * 1024;
 
-/// Read a pipe that may carry key material into zeroizing storage.
-///
-/// For a field-sized read the buffer is allocated once up front, so growth
-/// can never leave a half-copied secret behind in freed memory. A listing is
-/// allowed to grow past that: item names are not secrets, and refusing to
-/// read them would break discovery on any sizeable vault.
+/// Read a pipe that may carry key material into zeroizing storage. A
+/// field-sized read never grows its buffer; only a listing may, for the
+/// reasons `MAX_FIELD_BYTES` and `MAX_LISTING_BYTES` give.
 async fn read_output(
     pipe: &mut tokio::process::ChildStdout,
     max_bytes: usize,

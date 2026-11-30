@@ -112,9 +112,7 @@ pub async fn run(config_path: &Path) -> Result<()> {
     refresher.at_startup();
     // Logged rather than printed as shell exports. `env` emits those, and they
     // are for a shell to evaluate — which nothing can do with the output of a
-    // command that then runs until it is stopped. In a service they went
-    // straight into the log, where two `export` lines read as something to copy
-    // rather than as a record of where the agent is listening.
+    // command that then runs until it is stopped.
     tracing::info!(
         socket = %socket_path.display(),
         master_password_idle_secs = ?config.master_password_idle().map(|idle| idle.as_secs()),
@@ -122,9 +120,9 @@ pub async fn run(config_path: &Path) -> Result<()> {
     );
 
     // Both run beside the agent rather than inside a request: the screen locks,
-    // and the idle time passes, when nobody is asking for a signature — which
-    // is the whole point of them. The watch is spawned unconditionally, because
-    // whether to watch at all is `watch`'s decision.
+    // and the idle time passes, when nobody is asking for a signature. The
+    // watch is spawned unconditionally, because whether to watch at all is
+    // `watch`'s decision.
     tokio::task::spawn(vaultlock::watch(
         config.lock_on_screen_lock,
         Arc::new(platform::SessionScreen),

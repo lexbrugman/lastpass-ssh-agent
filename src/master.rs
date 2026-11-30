@@ -51,10 +51,9 @@ pub trait MasterPasswordStore: Send + Sync {
 
 /// Nowhere to keep it: every read falls through to asking.
 ///
-/// Off macOS this is the only implementation there will be, and config
-/// validation refuses `touchid` there anyway. Compiled on macOS only for the
-/// tests, which use it to prove the portable rules around an absent store —
-/// there it is a stand-in rather than something the agent would reach.
+/// Off macOS this is the only implementation, and config validation refuses
+/// `touchid` there anyway. On macOS it is compiled for the tests alone, as a
+/// stand-in for an absent store.
 #[cfg(any(test, not(target_os = "macos")))]
 pub struct NoStore;
 

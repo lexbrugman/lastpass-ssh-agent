@@ -57,9 +57,7 @@ pub fn plaintext_key_path(var: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> O
 ///
 /// Without the master password `lpass` cannot tell a locked vault from no
 /// login — it reports "not logged in" for both — so a call that may not feed
-/// the password tells them apart by whether this file is there. Looked for
-/// under `data_file`'s rule, so a path variable set but empty means the usual
-/// place here, where `lpass` itself would look nowhere usable.
+/// the password tells them apart by whether this file is there.
 pub fn session_path(var: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
     data_file(var, "session_uid")
 }
@@ -167,9 +165,8 @@ pub async fn discover_ssh_key_items(
 
     // `lpass ls` does not carry the note type, so telling an SSH Key from a
     // credit card costs one `lpass` call per item — which on a large vault is
-    // most of a minute before the socket is even bound. Said up front so the
-    // wait is explained while it is happening rather than afterwards, and so
-    // the way out of it is on screen next to the reason for it.
+    // most of a minute before the socket is even bound. Said before the wait
+    // rather than after it, with the way out of it.
     tracing::info!(
         items = candidates.len(),
         "probing vault items for SSH Key notes, one lpass call each — pin [[keys]] in the \

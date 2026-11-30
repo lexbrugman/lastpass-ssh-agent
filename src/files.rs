@@ -3,8 +3,7 @@
 //! Both are written once here rather than in each caller, because both have a
 //! detail that is easy to leave out and invisible when you do: a write that is
 //! not atomic can be read half-finished, and an open that trusts a path can
-//! block forever on something that is not a file. Neither shows up in testing;
-//! both show up when something else is already going wrong.
+//! block forever on something that is not a file.
 
 use std::path::Path;
 
@@ -65,20 +64,17 @@ pub fn write_private(path: &Path, contents: &[u8], mode: u32) -> Result<()> {
 /// meaning for.
 ///
 /// The type is checked on the open file rather than on the path, and the open
-/// itself is non-blocking. Both matter. A FIFO opened for reading waits for a
-/// writer that may never come, and every caller here is a process that exists to
-/// do one thing, so one would hang that process outright with nothing left
-/// running to say why. Checking the path first and opening second leaves a
-/// window in which the answer can change between the two.
-/// `knownhosts::read_small` guards its own read the same way, and for the same
-/// reason.
+/// itself is non-blocking. A FIFO opened for reading waits for a writer that
+/// may never come, which would hang the whole process with nothing left
+/// running to say why; and checking the path first leaves a window in which
+/// the answer can change before the open. `knownhosts::read_small` guards its
+/// own read the same way.
 ///
-/// A symlink is refused outright, which is why `O_NOFOLLOW` is here as well.
-/// These are files the agent writes into its own directory, so a link at one of
-/// those names was put there by something else — and following it would let
-/// that something else choose which file the agent reads, quietly, while every
-/// regular-file check still passed. `knownhosts` is deliberately not read this
-/// way: a symlinked `known_hosts` is an ordinary thing for a person to have.
+/// A symlink is refused outright, hence `O_NOFOLLOW`. These are files the
+/// agent writes into its own directory, so a link at one of those names was
+/// put there by something else, which would then choose what the agent reads
+/// while every regular-file check still passed. `knownhosts` is deliberately
+/// not read this way: a symlinked `known_hosts` is an ordinary thing to have.
 pub fn open_regular(path: &Path) -> Result<Option<std::fs::File>> {
     use std::os::unix::fs::OpenOptionsExt as _;
 

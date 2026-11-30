@@ -174,7 +174,6 @@ pub trait PassphraseStore: Send + Sync {
     /// passphrase was kept must say where, or the reader is left guessing
     /// whether it means a file on disk.
     fn name(&self) -> &'static str;
-    /// The passphrase remembered for this fingerprint, if there is one.
     async fn get(&self, fingerprint: &str) -> Result<Option<Zeroizing<Vec<u8>>>, String>;
     /// Remember (or replace) the passphrase for this fingerprint.
     async fn set(&self, fingerprint: &str, secret: &[u8]) -> Result<(), String>;
@@ -237,9 +236,8 @@ impl Unlocker {
         // fallback.
         if !stored.is_empty() {
             tracing::debug!(item = %entry.item_id, source = "lastpass", "passphrase resolved");
-            // Authoritative. A wrong value fails the signature here rather
-            // than falling through, or anything able to draw a prompt could
-            // override a passphrase the vault pins.
+            // Authoritative: a wrong value fails the signature here and never
+            // falls through to the fallback; see the module documentation.
             return decrypt(encrypted, &stored);
         }
 
@@ -337,8 +335,7 @@ impl Unlocker {
         }
 
         let typed = self.ask(entry, gate).await?;
-        // Verified first. A typo must never become a stored credential, which
-        // is why decryption happens here and not after this function returns.
+        // Verified first: a typo must never become a stored credential.
         let key = decrypt(encrypted, &typed)?;
         if let Err(e) = self.store.set(&fingerprint, &typed).await {
             // Not fatal: the signature can go ahead, and the next one asks.
@@ -364,7 +361,6 @@ fn decrypt(encrypted: &ssh_key::PrivateKey, secret: &[u8]) -> Result<ssh_key::Pr
         .map_err(|e| format!("decrypting private key: {e}"))
 }
 
-/// The platform's passphrase store.
 #[cfg(target_os = "macos")]
 fn default_store() -> std::sync::Arc<dyn PassphraseStore> {
     std::sync::Arc::new(keychain::Keychain)
@@ -375,12 +371,9 @@ fn default_store() -> std::sync::Arc<dyn PassphraseStore> {
     std::sync::Arc::new(secretservice::SecretServiceStore)
 }
 
-/// Build the prompt selected by the config.
-///
-/// It follows the confirmation transport: whoever set `confirm` has already
-/// said how they can be reached. `confirm = "off"` is not such a statement —
-/// it means "stop asking me to approve signatures", not "I am unreachable" —
-/// so that case takes the platform default instead.
+/// The prompt follows the confirmation transport: whoever set `confirm` has
+/// already said how they can be reached. `confirm = "off"` names none, so that
+/// case takes the platform default; see `prompt::from_config`.
 pub fn from_config(
     config: &crate::config::Config,
 ) -> crate::error::Result<Arc<dyn PassphrasePrompt>> {

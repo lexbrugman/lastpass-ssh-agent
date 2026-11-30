@@ -140,7 +140,7 @@ fn secure_enclave_shim() {
 /// `/usr/bin/xcrun` rather than a bare `xcrun`, so nothing earlier on `PATH`
 /// can substitute a swiftc of its own into an object file that gets linked into
 /// the released binary. The idea is GoDaddy's `hardware-enclave`, which
-/// documents it as build-time trust; it costs nothing to copy.
+/// documents it as build-time trust.
 fn xcrun<const N: usize>(args: [&str; N]) -> String {
     let output = Command::new("/usr/bin/xcrun")
         .args(args)
@@ -219,8 +219,7 @@ fn git_common_dir() -> Option<String> {
 }
 
 /// The real git directory. In a linked worktree `.git` is a file holding a
-/// `gitdir:` pointer, so watching `.git/HEAD` blindly would watch nothing
-/// and leave the commit stamp frozen at whatever the first build saw.
+/// `gitdir:` pointer, so watching `.git/HEAD` blindly would watch nothing.
 fn git_dir() -> Option<String> {
     let meta = std::fs::metadata(".git").ok()?;
     if meta.is_dir() {

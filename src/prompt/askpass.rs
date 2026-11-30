@@ -85,11 +85,10 @@ impl Transport for AskpassTransport {
         let mut child = self.spawn(message, Mode::Secret)?;
         let mut stdout_pipe = child.stdout.take().expect("stdout is piped");
 
-        // Read the answer into capped zeroizing storage rather than letting
-        // `wait_with_output` collect it: the helper is whatever program the
-        // config names, so its output is neither trusted to be small nor
-        // something to buffer in a plain growing Vec. A timeout that drops
-        // this future still wipes whatever had arrived.
+        // `read_secret` rather than `wait_with_output`, which would collect
+        // the answer in a plain growing Vec: the helper is whatever program
+        // the config names, so its output is not trusted to be small. A
+        // timeout that drops this future still wipes whatever had arrived.
         let io = async {
             let secret = super::read_secret(&mut stdout_pipe).await?;
             let status = super::reap(&mut child).await?;

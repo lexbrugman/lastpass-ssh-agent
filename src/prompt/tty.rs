@@ -255,8 +255,7 @@ impl Drop for TerminalMode {
         // a half-typed passphrase and run it as a command. This is the last
         // point that controls them.
         //
-        // Only when entry did not finish: after a completed line the queue
-        // holds type-ahead meant for whatever runs next.
+        // Only when entry did not finish; see `keep_queued_input`.
         //
         // Best effort: nothing useful follows a failure, and Drop must not
         // panic while a signature is being abandoned.
@@ -281,9 +280,6 @@ async fn read_line(
 ) -> std::io::Result<Option<Zeroizing<Vec<u8>>>> {
     let terminal = open(path)?;
 
-    // Anything typed before the prompt appeared was meant for something else.
-    // Left queued it would be read as the answer — and with echo off the user
-    // would never see that it had been.
     discard_pending_input(&terminal);
 
     // Declared *after* `terminal` on purpose: locals drop in reverse order, so
@@ -293,11 +289,8 @@ async fn read_line(
 
     write_all(&terminal, prompt.as_bytes()).await?;
 
-    // Allocated once, up front: growing this buffer would copy the bytes
-    // typed so far into a new allocation and free the old one unwiped,
-    // leaving fragments of a passphrase behind that zeroizing the final
-    // buffer cannot reach. The same buffer for a yes/no answer, which costs
-    // nothing and keeps one reader.
+    // Allocated once, up front; `MAX_PASSPHRASE_BYTES` says why. The same
+    // buffer for a yes/no answer, which costs nothing and keeps one reader.
     let mut line: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::with_capacity(max_bytes));
     let mut too_long = false;
     loop {

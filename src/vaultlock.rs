@@ -14,14 +14,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-/// How often the lock state is sampled.
-///
-/// A lock lasts as long as someone is away from the machine, so there is
-/// nothing to gain from a tight loop: the question is only how long the key
-/// outlives the lock, and a few seconds either way does not change what an
-/// attacker at the keyboard could do. Slow enough that the cost of asking is
-/// irrelevant, quick enough that "I locked it" and "the vault is shut" are the
-/// same moment to a person.
+/// How often the lock state is sampled, which is how long the key can outlive
+/// the lock. A few seconds does not change what an attacker at the keyboard
+/// could do, and keeps "I locked it" and "the vault is shut" the same moment
+/// to a person.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 /// How many unreadable readings in a row cost the key, on a watch that had
@@ -36,9 +32,7 @@ const MAX_UNREADABLE_IN_A_ROW: u32 = 3;
 
 /// Somewhere the session's screen-lock state can be read.
 ///
-/// A trait for the same reason `VaultKey` is one: it keeps the watcher's rules
-/// testable without a desktop. The real implementation asks the platform, and a
-/// test's hands out a scripted sequence.
+/// A trait so the watcher's rules are testable without a desktop.
 ///
 /// Async because one implementation asks another process over D-Bus, and a
 /// synchronous answer would mean blocking a runtime thread until it replies.
@@ -47,16 +41,15 @@ pub trait ScreenLock: Send + Sync {
     /// Whether the screen is locked right now, or `None` when it cannot be read.
     ///
     /// `None` is never "unlocked": the watcher stops if the first reading fails,
-    /// and forgets the key over enough later ones in a row. Keeping "no answer"
-    /// apart from "not locked" is what lets this module have no `cfg` in it. An implementation
-    /// therefore does not need to know which kind of failure it is looking at.
+    /// and forgets the key over enough later ones in a row. An implementation
+    /// does not need to know which kind of failure it is looking at.
     async fn is_locked(&self) -> Option<bool>;
 }
 
 /// Something holding what opens the vault, which can be told to forget it.
 ///
-/// A trait so the watcher's rules are testable without a vault: the real
-/// implementation is `crate::unlock::Unlock`, and a test's counts calls.
+/// A trait so the watcher's rules are testable without a vault; in production
+/// it is `crate::unlock::Unlock`.
 #[async_trait::async_trait]
 pub trait VaultKey: Send + Sync {
     /// Drop it. Already dropped is a success with nothing to do.
@@ -88,21 +81,17 @@ async fn reading(screen: &dyn ScreenLock, within: Duration) -> Option<bool> {
 /// Watch the lock state until the process ends, forgetting the vault key each
 /// time the screen goes from unlocked to locked.
 ///
-/// `screen` is `platform::SessionScreen` in production. A `None` on the very
-/// first sample means this platform cannot answer at all, and the watch stops
-/// rather than spinning: there is nothing to learn by asking again. Once one
-/// reading has succeeded the platform has proved it can answer, so a later `None`
-/// is a failure rather than an absence: retried, and at
-/// `MAX_UNREADABLE_IN_A_ROW` of them the key is forgotten. The watch itself never
-/// ends for that — the state may become readable again, and the lock after
-/// that is one to catch.
-/// `enabled` is the config setting rather than a caller-side `if`, so that the
-/// decision lives here with the rest of the logic.
+/// A `None` on the very first sample means this platform cannot answer at
+/// all, and the watch stops rather than spinning. Once one reading has
+/// succeeded, a later `None` is a failure rather than an absence: retried, and
+/// at `MAX_UNREADABLE_IN_A_ROW` of them the key is forgotten. The watch itself
+/// never ends for that — the state may become readable again, and the lock
+/// after that is one to catch.
 ///
-/// Both arguments are trait objects rather than generics: this runs once for the
-/// life of the process, so there is nothing to gain from monomorphising it, and
-/// a single instantiation is what lets every path through it be accounted for in
-/// one place.
+/// `enabled` is the config setting rather than a caller-side `if`, so that the
+/// decision lives here with the rest of the logic. Both arguments are trait
+/// objects rather than generics: one instantiation is what lets coverage
+/// account for every path through it in one place.
 pub async fn watch(
     enabled: bool,
     screen: Arc<dyn ScreenLock>,

@@ -6,9 +6,8 @@ use clap::{Parser, Subcommand};
 /// calendar-based, so it says how old a build is on sight; the commit pins
 /// exactly which build it is.
 ///
-/// Both come from `build.rs`, not from `CARGO_PKG_VERSION`: the released
-/// version lives in the release that publishes it and is never committed, so
-/// the manifest holds a placeholder that would be a lie to print.
+/// Both come from `build.rs`, never from `CARGO_PKG_VERSION`, which is a
+/// placeholder; `build.rs` says why.
 fn version() -> &'static str {
     static VERSION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         format!(

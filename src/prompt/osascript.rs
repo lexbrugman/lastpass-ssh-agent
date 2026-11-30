@@ -159,11 +159,9 @@ impl OsascriptTransport {
         let mut stdout_pipe = child.stdout.take().expect("stdout is piped");
         let mut stderr_pipe = child.stderr.take().expect("stderr is piped");
 
-        // The dialog prints the typed text on stdout, so it goes into capped
-        // zeroizing storage rather than a plain Vec grown to fit — the same
-        // reason the LastPass field reader is capped. Both pipes are read
-        // concurrently: a full stderr would otherwise wedge osascript before
-        // it closes stdout.
+        // The dialog prints the typed text on stdout, hence `read_secret`.
+        // Both pipes are read concurrently: a full stderr would otherwise
+        // wedge osascript before it closes stdout.
         let io = async {
             let (stdout, diagnostics) = tokio::try_join!(
                 super::read_secret(&mut stdout_pipe),

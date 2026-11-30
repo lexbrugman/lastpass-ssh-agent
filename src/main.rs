@@ -62,7 +62,6 @@ use crate::error::{Error, Result};
 
 /// setrlimit(0,0)/umask cannot fail in practice; keep the fatal path out of
 /// the coverage accounting rather than pretending it's testable.
-/// (`unwrap_or_else` dictates the by-value signature.)
 #[expect(
     clippy::needless_pass_by_value,
     reason = "unwrap_or_else requires FnOnce(Error)"
@@ -126,12 +125,10 @@ async fn run(cli: Cli) -> Result<()> {
     match command {
         Command::Doctor { test_confirm } => commands::doctor::run(&config_path, test_confirm).await,
         Command::Env => commands::env::run(&config_path),
-        // Before the config path is even resolved, so nothing this command can
-        // fail on happens unannounced. A service log otherwise begins at
-        // whatever went wrong with nothing saying which build it went wrong in,
-        // and an agent restarting in a loop reads the same as an upgrade that
-        // replaced the binary but not the running process. Paired with the
-        // "shutting down" line at the other end.
+        // Before the config is read, so nothing this command can fail on
+        // happens unannounced: a service log otherwise says nothing of which
+        // build went wrong, and an agent restarting in a loop reads the same
+        // as an upgrade that replaced the binary but not the running process.
         Command::Start => {
             tracing::info!(
                 version = env!("LASTPASS_SSH_AGENT_VERSION"),

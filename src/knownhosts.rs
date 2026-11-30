@@ -25,11 +25,9 @@ pub struct HostNames {
 
 /// A few small files take microseconds, so anything near this is a filesystem
 /// that has stopped answering — `O_NONBLOCK` does not help for a regular file
-/// on a stalled mount. The names are worth less than the deadline: without one a
-/// hung read leaves the client that asked waiting as long as the mount stays
-/// wedged, for a label on a prompt. Only that client — the lookup is awaited
-/// before the interaction gate is taken, so it holds nothing another signature
-/// needs.
+/// on a stalled mount — and a label on a prompt is not worth waiting on one.
+/// Only the client that asked waits: the lookup is awaited before the
+/// interaction gate is taken, so it holds nothing another signature needs.
 const LOOKUP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl Default for HostNames {
@@ -102,8 +100,7 @@ fn deadline_expired(_: tokio::time::error::Elapsed) -> Vec<Option<String>> {
 /// The lookup task did not finish, so nothing gets a name. Never an error: a
 /// fingerprint is enough to approve a signature by.
 ///
-/// Excluded from coverage, and a named function rather than a closure so that
-/// costs a region and not a line: reaching it means `index_files` panicked.
+/// Excluded from coverage: reaching it means `index_files` panicked.
 #[cfg_attr(coverage_nightly, coverage(off))]
 #[expect(
     clippy::needless_pass_by_value,
@@ -144,7 +141,6 @@ impl Index {
         self.names.get(fingerprint).map(|names| names.join(", "))
     }
 
-    /// Fold one file's lines in.
     fn add(&mut self, contents: &str) {
         for line in contents.lines() {
             match parse_line(line) {
@@ -186,7 +182,6 @@ enum Line {
     Hashed,
 }
 
-/// Read one line. Pure, so every shape of line is testable directly.
 fn parse_line(line: &str) -> Option<Line> {
     let line = line.trim();
     if line.is_empty() || line.starts_with('#') {
@@ -228,8 +223,7 @@ fn parse_line(line: &str) -> Option<Line> {
 /// The user's own `known_hosts` files.
 ///
 /// Excluded from coverage: the empty case needs a system reporting no home
-/// directory at all, which cannot be simulated in a test — the same reason
-/// `config::no_socket_path` is excluded.
+/// directory at all, which cannot be simulated in a test.
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn user_files() -> Vec<PathBuf> {
     dirs::home_dir().map_or_default(|home| {

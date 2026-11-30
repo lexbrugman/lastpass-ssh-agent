@@ -4,16 +4,14 @@
 //! it derives the key, uses it and exits, and `LPASS_AGENT_DISABLE` keeps it
 //! from starting the agent process that would otherwise hold that key for the
 //! whole machine. So nothing this agent does leaves the vault open to any
-//! other process: between calls, the only thing kept is the password itself,
-//! here. (A vault you unlocked yourself in a shell is another matter — `lpass`
-//! still reads that agent, and this one uses it as it finds it and never
-//! locks it.) The secret held is the password itself, because `lpass` accepts
-//! nothing else.
+//! other process: between calls, the only thing kept is the password, here —
+//! the password itself, because `lpass` accepts nothing else. (A vault you
+//! unlocked yourself in a shell is another matter — `lpass` still reads that
+//! agent, and this one uses it as it finds it and never locks it.)
 //!
 //! It is dropped when the screen locks, when it has gone unused for the
 //! configured idle time, when `lpass` reports it wrong, and when the agent
-//! exits. The next call that needs it asks again — the Secure Enclave first
-//! when that is configured and holds a sealed copy, the prompt otherwise.
+//! exits. The next call that needs it asks again, by `master::resolve`.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -70,7 +68,7 @@ impl Drop for Held {
 /// The password is held all the same: what pinning adds is keeping it off
 /// swap and out of dumps, and a lock limit exhausted by something else is not
 /// a reason to refuse the vault. Excluded from coverage: a test cannot arrange
-/// that limit. (`unwrap_or_else` dictates the by-value signature.)
+/// that limit.
 #[expect(
     clippy::needless_pass_by_value,
     reason = "unwrap_or_else requires FnOnce(io::Error)"

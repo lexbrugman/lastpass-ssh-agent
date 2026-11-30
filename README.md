@@ -33,39 +33,38 @@ What this agent **guarantees**:
 - **The host is named, and forwarding is visible.** The agent implements
   `session-bind@openssh.com`, so the prompt names the host each request is for
   — by hostname where `known_hosts` records one for that key, by fingerprint
-  otherwise — and each hop proved possession of its host key. It names the
-  account being logged in to as well, taken from what is being signed, so a
-  request for `root` does not read like one for `deploy`. A host whose
-  key is a certificate is bound like any other and shown by the fingerprint
-  of the key inside it; nothing else of the certificate is read, so one that
-  never expires binds as well as one that does. When the request
-  arrived over a connection you forwarded with `ssh -A` it says so and warns
-  that it may have originated there rather than on your machine; without that,
-  a relayed request looks identical to one you made yourself. Bindings whose
-  signature does not verify are refused and never displayed. A refusal is not
-  the end of it: `ssh` carries on regardless, so a host you forward to could
-  otherwise present a key the agent refuses and have its requests read as
-  local ones. So the first binding a connection sends decides: when it is
-  refused and was for a forwarded connection, nothing is signed over that
-  connection at all. (One refused after another was accepted changes nothing:
-  the connection stays bound where it was.) When it was for your own login — a
-  host with an RSA key under 2048 or over 4096 bits, say, which the agent
-  cannot check — the request is signed as one that names no host, the prompt
-  says its destination is unknown because that key could not be checked, its approval is not remembered,
-  and nothing binds afterwards. On a bound
-  connection only a user-authentication request for the session bound last is
-  signed — a binding is a host's signature over a session id and nothing else,
-  replayable by anyone who has connected to that host, so what is signed has
-  to say which session it is for. Nothing binds after the destination, and a
-  binding seen before changes nothing. Over a forward, the last host is
-  verified only when the request names its server, as `ssh` does for a
-  server offering host-bound authentication (OpenSSH 8.9 and later, GitHub).
-  For any other the prompt says **unverified destination**: the forwarded
-  side supplied that host, the session being signed for may be with a
-  different server, and such an approval is not remembered unless you ask
-  for that. With a client that forwards without binding none of this applies
-  — a local `ssh` older than 8.9, or anything else relaying the socket: no
-  binding arrives, so a forwarded request cannot be told from a local one.
+  otherwise — and the account being logged in to, taken from what is being
+  signed. A request that arrived over a connection you forwarded with
+  `ssh -A` says so, and warns that it may have originated there rather than
+  on your machine. The rules behind that:
+  - Each hop proved possession of its host key: a binding whose signature
+    does not verify is refused and never displayed. A host whose key is a
+    certificate is bound like any other and shown by the fingerprint of the
+    key inside it; nothing else of the certificate is read.
+  - The first binding a connection sends decides what a refusal means,
+    because `ssh` carries on after one. Refused on a forwarded connection,
+    nothing is signed over that connection at all — otherwise a host you
+    forward to could present a key the agent refuses and have its requests
+    read as local ones. Refused on your own login — a host with an RSA key
+    under 2048 or over 4096 bits, say, which the agent cannot check — the
+    request is signed as one that names no host: the prompt says its
+    destination is unknown because that key could not be checked, its
+    approval is not remembered, and nothing binds afterwards. A binding
+    refused after another was accepted changes nothing.
+  - On a bound connection only a user-authentication request for the session
+    bound last is signed. A binding is a host's signature over a session id
+    and nothing else, replayable by anyone who has connected to that host, so
+    what is signed has to say which session it is for. Nothing binds after
+    the destination, and a binding seen before changes nothing.
+  - Over a forward, the last host is verified only when the request names its
+    server, as `ssh` does for a server offering host-bound authentication
+    (OpenSSH 8.9 and later, GitHub). For any other the prompt says
+    **unverified destination**: the forwarded side supplied that host, the
+    session being signed for may be with a different server, and such an
+    approval is not remembered unless you ask for that.
+  - A client that forwards without binding — a local `ssh` older than 8.9, or
+    anything else relaying the socket — sends nothing to go on, so its
+    forwarded requests cannot be told from local ones.
 - **Read-only agent.** `ssh-add` (add/remove/lock/unlock) is refused. The
   agent serves every usable SSH Key item the account can see, shared folders
   included — what you can use in the vault, you can use here, for the key
@@ -493,23 +492,21 @@ not need a restart. A vault that is merely locked
 The agent writes the identities it serves — item ids, names and public keys,
 nothing secret — to `agent.sock.identities` beside the socket. The next start
 reads that instead of the vault, so it binds at once whether the vault is open
-or not, and the vault is opened only when a signature needs it. So only the
-very first start reads the vault, and every start after it asks for nothing:
-nothing but signing touches the vault. A first start that finds the vault
-locked asks for the master password like a signature would; one that cannot
-ask — no prompt it can show, or no login — fails and says so. Under a service
-manager that would be a restart loop, so run `list` once with the vault open
-before enabling the service: it writes the same file.
+or not, and the vault is opened only when a signature needs it. A first start
+that finds the vault locked asks for the master password like a signature
+would; one that cannot ask — no prompt it can show, or no login — fails and
+says so. Under a service manager that would be a restart loop, so run `list`
+once with the vault open before enabling the service: it writes the same file.
 
 After a signature succeeds the agent refreshes its set and the file in the
 background, at most once an hour — so a key added to the vault appears on the
 first signature that falls outside that hour, without a restart. A start does
 the same if the vault is open at the time. A new key cannot announce itself, so
 if nothing is signing with an existing key and the vault is locked: unlock it,
-run `list`, which rewrites the file, and restart. A running agent keeps its own
-set until its next refresh. A signature that finds the vault contradicting the file — a key
-rotated inside its item, or the item gone — discards it, and the next start reads
-the vault again. `doctor` reports what is written down.
+run `list`, which rewrites the file, and restart. A signature that finds the
+vault contradicting the file — a key rotated inside its item, or the item
+gone — discards it, and the next start reads the vault again. `doctor` reports
+what is written down.
 
 ### Start automatically
 
@@ -524,10 +521,9 @@ Do **not** use `sudo brew services`: as a system daemon the agent has no GUI
 session, so every confirmation prompt fails closed and nothing is ever
 signed. On Linux a background service also has no terminal, so the default
 `tty` confirmation cannot work — set `confirm = "askpass"` with a helper such
-as `/usr/bin/ssh-askpass` before starting it. And before the first start as
-a service, run `lastpass-ssh-agent list` once with the vault open: that
-writes the identities down, so the service never has to read the vault at
-startup (see [Starting without the vault](#starting-without-the-vault)).
+as `/usr/bin/ssh-askpass` before starting it. And run `lastpass-ssh-agent
+list` once with the vault open before the first start as a service (see
+[Starting without the vault](#starting-without-the-vault)).
 
 <details>
 <summary>Managing launchd yourself instead</summary>
@@ -645,11 +641,10 @@ unlocking — do not run `lpass` yourself — and every lock is one it sees.
 ## Notes & limitations
 
 - **Passphrase-protected keys** work: the agent reads the item's
-  `Passphrase` field and decrypts in memory. Storing key + passphrase in the
-  same vault item means the passphrase adds nothing against a vault
-  compromise — it only protects the key blob in transit/backups. Leaving that
-  field empty is what buys the separation; see [Keeping the passphrase out of
-  the vault](#keeping-the-passphrase-out-of-the-vault).
+  `Passphrase` field and decrypts in memory. A passphrase stored beside its
+  key adds nothing against a vault compromise; leaving the field empty is
+  what buys the separation — see [Keeping the passphrase out of the
+  vault](#keeping-the-passphrase-out-of-the-vault).
 - **Secret prompts share `confirm_timeout_secs`** (30s by default) — the key
   passphrase and the master password. Generous for pressing a button, tight for
   typing a long secret; raise it if entry keeps timing out.
@@ -689,11 +684,6 @@ unlocking — do not run `lpass` yourself — and every lock is one it sees.
   connection. Running out of file descriptors makes the agent wait for some
   to be freed, not stop: it holds the master password, and stopping would be
   something whoever opened the connections could do to it.
-- `ssh-agent-lib`'s own logging is capped at INFO even under
-  `RUST_LOG=debug`: its debug output Debug-formats whole requests, and an
-  `AddIdentity` request carries the client's private key. Routine refusals do
-  not reach it at all — this agent answers them itself, so a probe or a Deny
-  is never logged as a fault.
 - Each signature costs an `lpass show` (~100–500 ms against the local vault
   cache). That is the price of the no-caching design.
 - Item lookups use the LastPass **item id**, not the name, so renames are
@@ -714,12 +704,6 @@ unlocking — do not run `lpass` yourself — and every lock is one it sees.
   which key a host takes with `IdentitiesOnly yes` and an `IdentityFile`
   pointing at its public key in `ssh_config`. `doctor` says so when the set
   is that large.
-- The vault is asked for the master password by the first signature that
-  needs it, and stays open to this agent until the next screen lock or
-  `master_password_idle_secs` of disuse — the lock bounds exposure, it does not
-  make each signature cost a password. A shell where you ran `lpass` yourself
-  keeps the vault open machine-wide for the hour `lpass` gives it; this agent
-  neither extends nor cuts that.
 - Auto-discovery costs one `lpass` call per vault item, eight at a time:
   `lpass ls` reports names and ids but not the note type, so every item has to
   be asked. A few hundred items are quick; a few thousand are most of a minute
@@ -734,56 +718,12 @@ unlocking — do not run `lpass` yourself — and every lock is one it sees.
 ## Releasing
 
 Releases are automatic: **every push to `master` that passes the gate
-publishes one**, and nothing has to be tagged by hand. The next version comes
-from the date (`2026.810.0`, then `2026.810.1` for a second release the same
-day — so every build gets a unique number without anyone choosing it). Pushes
-to any other branch, such as `dev`, only run the tests.
+publishes one**, versioned from the date, and nothing is tagged or committed
+by hand. Pushes to any other branch, such as `dev`, only run the tests.
+`AGENTS.md` describes the pipeline and the invariants that hold it together.
 
-**Nothing is ever committed to release.** The version lives in the git tag and
-nowhere else: `[package] version` in `Cargo.toml` is a permanent `0.0.0`
-placeholder, and `build.rs` stamps the real one into the binary at build time.
-That is what keeps `master` and `dev` from drifting apart — there is no release
-commit on `master` for `dev` to be perpetually behind by.
-
-One push to `master` is one CI run, and the release is the tail of it:
-
-```
-ci.yml                          on: push, branches only
-├── resolve-release.yml         master → the next CalVer; anything else → ""
-├── checks.yml                  the gate, on every branch
-├── build-release.yml           the four targets, packaged and checksummed
-├── publish-release.yml         draft → assets → publish (this creates the tag)
-└── publish-homebrew-formula.yml
-```
-
-Whether a push releases is decided in one place, `resolve-release.yml`, and
-every job downstream keys off its output rather than testing the branch. The
-gate is a dependency of the build, so a release cannot start without it, and
-there is no way to trigger one by hand that skips it.
-
-The release is created as a draft, filled with the archives, and only then
-published — which is the moment GitHub creates the tag. A run that dies partway
-therefore leaves a discardable draft rather than a tag pointing at a release
-that was never finished, and because `resolve-release.yml` counts drafts too,
-the abandoned number is not handed out again.
-
-Before the draft is created, the publish job attests the archives with
-`actions/attest-build-provenance`: a signed statement, recorded by GitHub
-against each archive's digest, that this repository's workflow built it from
-this commit. That is what `gh attestation verify` checks at install time, and
-it is the one thing in the pipeline that a checksum cannot replace — the
-`.sha256` files are produced by the same job that produces the archives, so
-anything able to swap one can swap the other. The attestation is signed with
-a short-lived certificate issued to the workflow run itself (`id-token:
-write`), so there is no key to keep.
-
-`publish-homebrew-formula.yml` runs last, once the release is published: it
-generates the formula with `packaging/homebrew/generate-formula.sh` from the
-checksums attached to the release, and those URLs do not resolve while the
-release is still a draft.
-
-To publish to a tap, create a `homebrew-tap` repository and give the release
-a deploy key for it:
+Publishing to a tap needs the pipeline's one credential. Create a
+`homebrew-tap` repository and give the release a deploy key for it:
 
 ```sh
 ssh-keygen -t ed25519 -N "" -C "lastpass-ssh-agent tap" -f tap-deploy-key
@@ -794,11 +734,6 @@ ssh-keygen -t ed25519 -N "" -C "lastpass-ssh-agent tap" -f tap-deploy-key
 - private half → this repository → Settings → Environments → **`release`** →
   add secret `TAP_DEPLOY_KEY`, and set that environment's deployment branch
   policy to `master`
-
-This is the pipeline's only credential — everything else runs on the built-in
-`GITHUB_TOKEN` and the run's own OIDC identity, and the tap needs a key of its
-own solely because it is a different repository, which that token cannot write
-to.
 
 A deploy key rather than a personal access token because it is bound to that
 one repository, belongs to no user account, and does not expire. An
@@ -812,81 +747,21 @@ Without the secret the formula is simply attached to each release instead.
 
 ## Dependencies
 
-Updates come from [Renovate](https://docs.renovatebot.com); install the app
-on the repository and `renovate.json` governs it. Everything carrying a
-version is tracked as precisely as its own format allows:
+Updates come from [Renovate](https://docs.renovatebot.com), which targets
+`dev`: every merge to `master` publishes a release, so pointing it at
+`master` would ship one per dependency bump. `renovate.json` holds the rules
+and the reason for each, including the packages that are held back together.
 
-- **Crates** keep caret ranges in `Cargo.toml`, and `Cargo.lock` is
-  committed. Cargo's default range strategy resolves to `update-lockfile`,
-  so an in-range release changes only the lock file and the manifest stays
-  permissive. Those arrive grouped into one pull request rather than one per
-  crate — they are accepted on the strength of the gate, not read one by one
-  — while a major keeps a pull request of its own, since those are read. A
-  crate still on `0.x` counts as a major at every minor, as cargo's caret
-  does, and is never grouped.
-- **The rest of the locked tree** — the transitive crates with no manifest
-  entry of their own — is refreshed by `lockFileMaintenance`, weekly. Direct
-  dependencies are a small fraction of what actually gets compiled, and
-  without this nothing would ever move them.
-- **Actions are pinned to exact releases** (`actions/checkout@v7.0.1`, not
-  `@v7`), which is what makes a patch release show up as a pull request at
-  all; a floating major tag stays silent until the next major. Digests are
-  deliberately not pinned (`"pinDigests": false`) — an exact tag is specific
-  enough to track and stays readable.
-- **The stable toolchain is one version in three places**: `rust:<version>-slim`
-  in the Dockerfile, `dtolnay/rust-toolchain@<version>` in the workflows, and
-  `rust-version` in `Cargo.toml`. Renovate moves all three in a single pull
-  request (a regex manager in `renovate.json` reads the latter two against the
-  `rust` image tags), so the local gate and CI always run the same compiler, a
-  new release's lints arrive as a reviewed change rather than as a red build,
-  and the minimum version the crate claims is the one that is actually built.
-
-Two things are deliberately not tracked, because a version is the wrong
-thing to pin:
-
-- **`dtolnay/rust-toolchain@nightly`** is a branch reference, not a version.
-  It only runs the coverage build, and the point is to instrument with
-  whatever nightly is today.
-- **The `tool:` inputs to `taiki-e/install-action`** name `cargo-audit` and
-  `cargo-llvm-cov` without versions, matching how the dev container fetches
-  them. Pinning one side only would let CI and the container drift apart.
-
-Three packages are held back together: **`ssh-key`, `signature` and
-`rand_core`**, majors and minors off. One chain pins all of them —
-`ssh-agent-lib` depends on `ssh-key ^0.6`, which is built on `signature` 2 and
-`rand_core` 0.6. The latter two are declared directly here only to import the
-traits those crates implement and to guarantee the `getrandom` feature `OsRng`
-needs, so their versions are not ours to choose: bumping one alone puts two
-incompatible copies of a crate in one binary, and cargo either fails to resolve
-or compiles against the wrong traits. They lift together, once `ssh-agent-lib`
-ships on `ssh-key` 0.7+ — which is also what would retire the `rsa` advisory
-below, since `rsa` 0.10 arrives with the same wave.
-
-**`zbus` tracks `secret-service`** for the same kind of reason, on Linux only.
-`secret-service` is the passphrase store and depends on `zbus ^5`; `zbus` is
-declared directly on top of it purely to read one property off logind. Two zbus
-majors in one binary would each open a bus connection of their own, so the two
-entries move as a pair.
-
-Renovate targets `dev` (`"baseBranchPatterns"`), not `master`. That matters
-here: every merge to `master` publishes a release, so pointing it at `master`
-would ship a release per dependency bump. Updates instead accumulate on
-`dev` and go out when you promote it.
+Two things are deliberately unversioned: the nightly toolchain, which only
+runs the coverage build, and the `tool:` inputs to `taiki-e/install-action`,
+which match how the dev container fetches the same tools — pinning one side
+only would let CI and the container drift apart.
 
 Renovate only proposes upgrades, so it is silent about a vulnerability with
-no fixed version — the one case where you most want to know. `cargo audit`
-covers that gap from the other side: CI checks the locked tree against the
-[RustSec](https://rustsec.org) database, and a release cannot go out under
-an advisory nobody has looked at. Accepted advisories live in
+no fixed version. `cargo audit` covers that gap in CI: a release cannot go
+out under an advisory nobody has looked at. Accepted advisories live in
 `.cargo/audit.toml`, each with the reasoning for accepting it; anything not
 listed there fails.
-
-One of them is **RUSTSEC-2023-0071**, a timing sidechannel in the private-key
-operation of `rsa` before 0.10. Signatures are made with `rsa` 0.10, which
-fixes it. The older release is still in the dependency tree, because `ssh-key`
-builds on it, and is reached only to verify an RSA host key's signature — a
-public-key operation with no secret for timing to reveal — so the advisory is
-accepted for as long as that dependency carries it.
 
 ## Development
 
@@ -900,47 +775,23 @@ docker compose run --rm audit   # cargo audit (fetches the advisory db)
 docker compose run --rm shell   # interactive shell in the dev image
 ```
 
-The container runs unprivileged, because root bypasses the file permissions
-several tests assert on. The gate only reads the mounted checkout, so its ids
-need not match yours — on macOS they never do. If you do need them to line up,
-build with `DEV_UID=$(id -u) DEV_GID=$(id -g) docker compose build`, and
-`docker compose down -v` first if any service has already run: the cache
-volumes keep the ownership they were created with.
+`AGENTS.md` holds the working agreements: what the gate requires — every line
+and branch of production code covered — how tests are written, and how
+secrets are handled. `cargo audit` runs in CI but not in the gate, which
+stays offline.
 
-The first run builds the dev image. Toolchains are baked in, so refresh them
-occasionally with `docker compose build --pull --no-cache` — `--pull` alone
-only re-fetches the base image, and when nightly or a cargo plugin advances
-without that tag moving, the cached layers keep older tooling than CI
-installs.
+Three things about the container:
 
-If you work in a linked git worktree, export the commit so the `--version`
-stamp survives — `.git` there points at metadata outside the mount, which the
-container cannot follow:
+- It runs unprivileged, and its ids need not match yours. If you need them to
+  line up, build with `DEV_UID=$(id -u) DEV_GID=$(id -g) docker compose build`,
+  and `docker compose down -v` first if any service has already run: the
+  cache volumes keep the ownership they were created with.
+- Toolchains are baked into the image, so refresh them occasionally with
+  `docker compose build --pull --no-cache` — `--pull` alone only re-fetches
+  the base image.
+- In a linked git worktree, export the commit so the `--version` stamp
+  survives — `.git` there points at metadata outside the mount:
 
-```sh
-export LASTPASS_SSH_AGENT_COMMIT=$(git rev-parse --short=12 HEAD)
-```
-
-The gate itself is `./scripts/check.sh` (which the `check` service runs),
-and CI enforces the same on every push: `cargo fmt --check`, `cargo clippy`
-with the pedantic and nursery groups and `-D warnings`, the archive and
-formula-generator checks, and the test suite on macOS and Linux
-(`./scripts/test.sh`). If you do have the toolchain installed, the scripts run
-directly on the host too.
-
-CI adds one check the gate does not: `cargo audit` (see
-[Dependencies](#dependencies)). It is deliberately not in `check.sh`, which
-stays offline and hermetic — its result depends on a database fetched over
-the network and changes without the code changing, so a local run could fail
-for reasons that have nothing to do with your edit. The `audit` compose
-service runs it on demand.
-
-Tests always run instrumented, so "the tests pass" means every test passed
-*and* every line and branch of production code was covered — anything less
-fails. That needs a nightly toolchain for branch instrumentation
-(`cargo +nightly llvm-cov --branch`).
-
-Test modules themselves and a handful of provably-unreachable error edges
-(e.g. `setrlimit(0,0)` failing) are excluded via
-`#[cfg_attr(coverage_nightly, coverage(off))]`, each with a comment
-justifying why it cannot be exercised.
+  ```sh
+  export LASTPASS_SSH_AGENT_COMMIT=$(git rev-parse --short=12 HEAD)
+  ```

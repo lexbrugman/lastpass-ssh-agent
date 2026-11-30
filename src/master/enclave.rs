@@ -5,10 +5,8 @@
 //! `crate::enclave`, which compiles and is tested everywhere — this is only
 //! the crossing.
 //!
-//! Why the Enclave rather than the Keychain: a keychain item released on user
-//! presence needs an entitlement no command line tool can carry, while a key
-//! the keychain never holds needs none at all. The header of
-//! `swift/secure_enclave.swift` has the long version.
+//! Why the Enclave rather than the Keychain is in the header of
+//! `swift/secure_enclave.swift`.
 
 use zeroize::Zeroizing;
 
@@ -79,9 +77,9 @@ impl Enclave for SecureEnclave {
     }
 
     fn open(&self, sealed: &Sealed) -> Result<Zeroizing<Vec<u8>>, Outcome> {
-        // Allocated once at the most a master password can be, the way every
-        // other reader of a secret in this codebase is, so the plaintext never
-        // moves between allocations; the shim refuses rather than overruns.
+        // Allocated once at the most a master password can be, so the
+        // plaintext never moves between allocations; the shim refuses rather
+        // than overruns.
         let cap = crate::passphrase::MAX_PASSPHRASE_BYTES;
         let mut out = Zeroizing::new(vec![0u8; cap]);
         let mut len = 0usize;

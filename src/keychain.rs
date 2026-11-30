@@ -5,12 +5,9 @@
 //! and a second system prompt on top of each one would make ordinary use
 //! impractical.
 //!
-//! The master password is deliberately *not* here. Protecting a keychain item
-//! with user presence needs the data-protection keychain, which needs an
-//! entitlement no command line tool can carry. It is held in the Secure
-//! Enclave instead, which never involves the keychain; the header of
-//! `swift/secure_enclave.swift` says why that route is open and this one is
-//! not.
+//! The master password is deliberately *not* here: it is sealed to the Secure
+//! Enclave instead, and the header of `swift/secure_enclave.swift` says why
+//! that route is open and this one is not.
 //!
 //! No decisions in this file. When to consult a store, what a failure means and
 //! what happens when nothing is there are all questions for the modules that
@@ -69,8 +66,7 @@ impl Item {
 }
 
 /// The query for one item. A free function because it is built on the blocking
-/// thread, where there is no `Item` to borrow — `PasswordOptions` cannot cross
-/// threads, so only what it is made from does.
+/// thread, where there is no `Item` to borrow; `Item::get` says why.
 fn options(account: &str) -> PasswordOptions {
     PasswordOptions::new_generic_password(SERVICE, account)
 }

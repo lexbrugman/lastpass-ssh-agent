@@ -10,16 +10,12 @@
 //! password itself is, and gone when the agent exits — so the first unlock
 //! after a start is typed.
 //!
-//! The shim itself is Swift behind a `cfg`, so only one CI job can reach it and
-//! nobody without a Mac can compile it. Everything that is a *decision* lives
-//! here instead: which stage of a failed call means what, what to tell the user
-//! about it, and when a sealed copy is kept, replaced and dropped. All of it is
-//! ordinary logic over integers and bytes, so it is tested on every platform —
-//! which leaves the `cfg`-gated part with nothing in it but three calls.
+//! The shim itself is Swift behind a `cfg`, so everything that is a *decision*
+//! lives here instead: which stage of a failed call means what, what to tell
+//! the user about it, and when a sealed copy is kept, replaced and dropped. It
+//! is compiled and tested on every platform, which leaves the `cfg`-gated part
+//! with nothing in it but three calls.
 
-// Only macOS has anything to call this, but it is compiled and tested
-// everywhere on purpose — that is what keeps the `cfg`-gated adapter down to
-// three foreign calls with no decisions in them.
 #![cfg_attr(
     not(target_os = "macos"),
     allow(
@@ -62,7 +58,6 @@ const NOT_AUTHENTICATED: [i32; 7] = [-2, -3, -4, -9, -7, -8, -1004];
 /// What a call to the Enclave came back with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
-    /// It worked.
     Done,
     /// This machine has no Secure Enclave, so this store can never work here.
     Unavailable,
@@ -100,11 +95,9 @@ pub fn meaning(stage: i32, os_error: i32) -> Outcome {
 }
 
 impl Outcome {
-    /// How this reads in the agent's log.
-    ///
-    /// Every one of these ends up in the same place: a line saying the store
-    /// could not answer, followed by the prompt. So they are written to tell
-    /// the user what happens next, not to sound like an error.
+    /// How this reads in the agent's log. Each lands in a line saying the
+    /// store could not answer, followed by the prompt — so it says what
+    /// happens next rather than sounding like an error.
     pub fn describe(self) -> String {
         match self {
             Self::Done => "the Secure Enclave answered".into(),

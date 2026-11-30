@@ -152,10 +152,8 @@ fn check_lpass_binary(config: Option<&Config>) -> Result<(Check, Option<Arc<dyn 
 
 /// Whether the vault opens — with the master password, if it asks for one and
 /// this command may answer. `session` is where `lpass` writes a login down,
-/// for when it may not.
-///
-/// No check at all without a binary to ask with: that failure is already
-/// reported, and a second line about it would only repeat it.
+/// for when it may not. No check at all without a binary to ask with; `run`
+/// says why.
 async fn check_login(
     client: Option<&Arc<dyn LpassClient>>,
     session: Option<&Path>,

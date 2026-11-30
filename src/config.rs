@@ -69,9 +69,8 @@ pub enum MasterPassword {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KeyConfig {
-    /// `LastPass` item id (decimal digits, as shown by `lpass show` / `search`).
-    /// Ids are required to be numeric so they can never be mistaken for an
-    /// option when passed to lpass as an argument.
+    /// `LastPass` item id, as shown by `lpass show` / `search`; held to
+    /// `lpass::is_item_id`.
     pub id: String,
     /// Display name, used in confirmations and as the SSH key comment.
     #[serde(default)]
@@ -112,8 +111,6 @@ pub struct Config {
     #[serde(default)]
     pub askpass: Option<PathBuf>,
 
-    /// Where an encrypted key's passphrase comes from when the item's own
-    /// `Passphrase` field is empty.
     #[serde(default)]
     pub passphrase_fallback: PassphraseFallback,
 
@@ -126,8 +123,6 @@ pub struct Config {
     #[serde(default)]
     pub master_password_idle_secs: Option<u64>,
 
-    /// Where the master password comes from when the agent needs the vault
-    /// and holds none.
     #[serde(default)]
     pub master_password: MasterPassword,
 
@@ -192,13 +187,11 @@ impl Config {
     /// What a setup with no config file gets: exactly what an empty file
     /// parses to.
     ///
-    /// Parsed rather than constructed field by field, so it cannot drift.
-    /// A hand-written mirror still compiles when a new field's `#[serde(default)]`
-    /// says something else, and the two would then disagree about how the agent
-    /// behaves depending only on whether a file happens to exist.
+    /// Parsed rather than constructed field by field: a hand-written mirror
+    /// still compiles when a new field's `#[serde(default)]` says something
+    /// else, and the agent would then behave differently depending only on
+    /// whether a file happens to exist.
     fn empty() -> Self {
-        // Every field defaults, so the only way this fails is a bug in the
-        // struct's own serde attributes — which every other test would fail on.
         toml::from_str("").expect("a config of nothing but defaults must parse")
     }
 
@@ -287,11 +280,6 @@ impl Config {
         // rather than by failing to parse, because the mode is a reasonable
         // thing to write in a config shared between machines and deserves an
         // answer naming the platform.
-        //
-        // Each check is compiled out on the platform that supports the mode,
-        // where it could only ever be false. A runtime `cfg!` would leave a
-        // branch no test on either platform can take, which the coverage gate
-        // refuses.
         #[cfg(not(target_os = "macos"))]
         if self.uses_fallback(PassphraseFallback::Keychain) {
             return Err(Error::ConfigInvalid(
@@ -333,8 +321,7 @@ impl Config {
             .any(|key| self.passphrase_fallback(key) == wanted)
     }
 
-    /// How long a held master password may go unused: the configured idle
-    /// time, an hour when none is, and no limit for `0`.
+    /// How long a held master password may go unused; `None` is no limit.
     pub const fn master_password_idle(&self) -> Option<Duration> {
         match self.master_password_idle_secs {
             None => Some(DEFAULT_MASTER_PASSWORD_IDLE),
@@ -343,7 +330,6 @@ impl Config {
         }
     }
 
-    /// Resolved socket path (config override or platform default).
     pub fn socket_path(&self) -> Result<PathBuf> {
         self.socket
             .clone()

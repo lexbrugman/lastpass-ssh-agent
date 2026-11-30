@@ -175,6 +175,29 @@ impl LpassAgent {
         }
     }
 
+    fn handle_extension(&mut self, extension: &Extension) -> Response {
+        // A client may ask what we support before using anything. Answering
+        // matters: one that negotiates this way would otherwise never send a
+        // session binding, and forwarded requests would lose their host
+        // chain — silently, since everything else still works.
+        if extension.name == QueryResponse::NAME {
+            return Extension::new_message(QueryResponse {
+                extensions: vec![SessionBind::NAME.into()],
+            })
+            .map_or(Response::Failure, Response::ExtensionResponse);
+        }
+        if extension.name != SessionBind::NAME {
+            // The name is the client's to choose, and this line can share a
+            // terminal with a prompt.
+            tracing::debug!(
+                extension = %crate::text::display_bounded(&extension.name),
+                "refusing unsupported extension"
+            );
+            return Response::Failure;
+        }
+        self.bind_session(extension.details.as_ref())
+    }
+
     /// Record where this connection is bound, so the confirmation prompt
     /// can say whether a request reached us over a forwarded agent.
     ///
@@ -188,34 +211,14 @@ impl LpassAgent {
     /// which reads the host key as a plain key: a host with a certificate
     /// sends the certificate, and a binding refused for that would cost
     /// every such host its connection.
-    fn handle_extension(&mut self, extension: &Extension) -> Response {
-        // A client may ask what we support before using anything. Answering
-        // matters: one that negotiates this way would otherwise never send a
-        // session binding, and forwarded requests would lose their host
-        // chain — silently, since everything else still works.
-        if extension.name == QueryResponse::NAME {
-            return Extension::new_message(QueryResponse {
-                extensions: vec![SessionBind::NAME.into()],
-            })
-            .map_or(Response::Failure, Response::ExtensionResponse);
-        }
-        // some other vendor extension: unsupported, as advertised
-        if extension.name != SessionBind::NAME {
-            // The name is the client's to choose, and this line can share a
-            // terminal with a prompt.
-            tracing::debug!(
-                extension = %crate::text::display_bounded(&extension.name),
-                "refusing unsupported extension"
-            );
-            return Response::Failure;
-        }
+    fn bind_session(&mut self, details: &[u8]) -> Response {
         if self.refused_binding.is_some() {
             tracing::warn!(
                 "refusing a session binding: this connection already sent one that was refused"
             );
             return Response::Failure;
         }
-        let Some(bind) = signing::session_bind(extension.details.as_ref()) else {
+        let Some(bind) = signing::session_bind(details) else {
             tracing::warn!("refusing a malformed session binding");
             return self.refuse_binding(true);
         };
@@ -239,21 +242,30 @@ impl LpassAgent {
                 return self.refuse_binding(bind.is_forwarding);
             }
         };
-        // OpenSSH's own rules for what may follow a binding. A hop that is
-        // not forwarding the agent is the connection's destination, and
-        // nothing binds after it. A binding seen before — the same host key
-        // for the same session — is a replay and changes nothing. The same
-        // session under another key is a peer rewriting the chain, and is
-        // refused. A key seen before with a new session is a new connection
-        // to a host already on the chain, and is appended like any other hop
-        // (OpenSSH's `process_ext_session_bind` does the same): one wildcard
-        // host certificate serves many hosts under one key, and `ssh -A a`
-        // then `ssh a` is a chain of two. Replaying a retained
-        // binding this way buys a peer nothing: what it moves the connection
-        // to is a signature for that session, which the same peer could have
-        // by connecting to that host afresh — and the prompt names the host,
-        // warns of the forwarding, and says so when the request does not
-        // hold the signature to that host.
+        self.append_binding(&bind, &host_key)
+    }
+
+    /// Add a verified binding to this connection's chain, by OpenSSH's own
+    /// rules for what may follow one (`process_ext_session_bind`).
+    ///
+    /// A hop that is not forwarding the agent is the connection's
+    /// destination, and nothing binds after it. A binding seen before — the
+    /// same host key for the same session — is a replay and changes nothing.
+    /// The same session under another key is a peer rewriting the chain, and
+    /// is refused. A key seen before with a new session is a new connection
+    /// to a host already on the chain, and is appended like any other hop:
+    /// one wildcard host certificate serves many hosts under one key, and
+    /// `ssh -A a` then `ssh a` is a chain of two. Replaying a retained
+    /// binding this way buys a peer nothing: what it moves the connection to
+    /// is a signature for that session, which the same peer could have by
+    /// connecting to that host afresh — and the prompt names the host, warns
+    /// of the forwarding, and says so when the request does not hold the
+    /// signature to that host.
+    fn append_binding(
+        &mut self,
+        bind: &signing::SessionBindRequest<'_>,
+        host_key: &ssh_key::public::KeyData,
+    ) -> Response {
         if self.bindings.last().is_some_and(|last| !last.is_forwarding) {
             tracing::warn!(
                 "refusing a session binding: this connection is already bound to its \
@@ -493,6 +505,36 @@ impl LpassAgent {
         // `key` (and the encrypted original) zeroize on drop here.
     }
 
+    /// What the prompt for this request shows, over `bindings`.
+    fn context_for(&self, asked: &Asked<'_>, bindings: Vec<SessionBinding>) -> ConfirmContext {
+        ConfirmContext {
+            user: asked.user.map(<[u8]>::to_vec),
+            namespace: asked.namespace.map(<[u8]>::to_vec),
+            unverified_destination: asked.unverified_destination,
+            // only a direct login's refusal gets this far
+            unchecked_host: self.refused_binding.is_some(),
+            ..ConfirmContext::new(asked.entry, self.peer, bindings)
+        }
+    }
+
+    /// The question an approval of `ctx` is remembered under, when it may be
+    /// remembered at all.
+    ///
+    /// Past the first hop, a host the request does not name is the forwarded
+    /// side's claim: an approval for it is not remembered, or whoever made
+    /// the claim could reuse it for a session of their choosing — unless the
+    /// config says to anyway.
+    fn question_for(&self, ctx: &ConfirmContext) -> Option<String> {
+        (!ctx.unverified_destination || self.approvals.remembers_unverified())
+            .then(|| crate::confirm::approval_question(ctx))
+            .flatten()
+    }
+
+    /// The lock epoch `question` was approved in, when that approval stands.
+    fn remembered(&self, question: Option<&str>) -> Option<u64> {
+        question.and_then(|question| self.approvals.remembered_in(question))
+    }
+
     /// The user's answer for this request: remembered, or asked for now.
     ///
     /// A denial ends the request here.
@@ -501,53 +543,27 @@ impl LpassAgent {
         asked: &Asked<'_>,
         gate: &mut InteractionGate,
     ) -> Result<Answer, AgentError> {
-        let Asked {
-            entry,
-            user,
-            namespace,
-            unverified_destination,
-        } = *asked;
+        let entry = asked.entry;
         // The host lookup first: it can wait on the filesystem, and nothing
         // about it needs the user, so no other request should stand behind it.
         let bindings = self.named_bindings().await;
-        let describe = |bindings| ConfirmContext {
-            user: user.map(<[u8]>::to_vec),
-            namespace: namespace.map(<[u8]>::to_vec),
-            unverified_destination,
-            // only a direct login's refusal gets this far
-            unchecked_host: self.refused_binding.is_some(),
-            ..ConfirmContext::new(entry, self.peer, bindings)
-        };
-        // Past the first hop, a host the request does not name is the
-        // forwarded side's claim: an approval for it is not remembered, or
-        // whoever made the claim could reuse it for a session of their
-        // choosing — unless the config says to anyway.
-        let ask = |ctx: &ConfirmContext| {
-            (!unverified_destination || self.approvals.remembers_unverified())
-                .then(|| crate::confirm::approval_question(ctx))
-                .flatten()
-        };
-        let mut ctx = describe(bindings);
-        let mut question = ask(&ctx);
-        let remembered = |question: &Option<String>| {
-            question
-                .as_deref()
-                .and_then(|question| self.approvals.remembered_in(question))
-        };
+        let mut ctx = self.context_for(asked, bindings);
+        let mut question = self.question_for(&ctx);
         // Asked again once the gate is held: a second request with the same
         // question, arriving while the first was on screen, would otherwise
         // put a second prompt up for an answer just given. The context is
         // rebuilt there too, so what the prompt shows and what is remembered
         // are one snapshot of the requester, taken now rather than before
         // the wait. A request answered from memory takes no gate here; the
-        // vault turning out locked under it ends that answer, and `sign`
-        // comes back here for a new one before the vault is opened.
-        let mut answered = remembered(&question);
+        // vault turning out locked under it ends that answer, and
+        // `fetch_private_key` comes back here for a new one before the vault
+        // is opened.
+        let mut answered = self.remembered(question.as_deref());
         if answered.is_none() {
             gate.enter().await;
-            ctx = describe(ctx.bindings);
-            question = ask(&ctx);
-            answered = remembered(&question);
+            ctx = self.context_for(asked, ctx.bindings);
+            question = self.question_for(&ctx);
+            answered = self.remembered(question.as_deref());
         }
         if let Some(epoch) = answered {
             tracing::info!(item = %entry.item_id, key = %entry.name,
@@ -558,7 +574,17 @@ impl LpassAgent {
         // files it under: remembering is on, and this is a question that can
         // be remembered at all.
         ctx.remembered = question.is_some() && self.approvals.remembers();
-        match self.confirmer.confirm(&ctx).await {
+        self.ask(entry, &ctx, question).await
+    }
+
+    /// Put the prompt up. `question` is what a yes is remembered under.
+    async fn ask(
+        &self,
+        entry: &KeyEntry,
+        ctx: &ConfirmContext,
+        question: Option<String>,
+    ) -> Result<Answer, AgentError> {
+        match self.confirmer.confirm(ctx).await {
             Decision::Approve => Ok(Answer::Given {
                 question,
                 epoch: self.approvals.epoch(),
@@ -574,12 +600,118 @@ impl LpassAgent {
             }
         }
     }
+
+    /// Whom a request on a bound connection logs in as, and whether it names
+    /// the host it is for. An unbound connection has neither.
+    ///
+    /// On a bound connection, what is signed has to be a userauth request
+    /// for the session bound last — OpenSSH's own rule. A binding is a
+    /// host's signature over a session id, replayable by anyone who has
+    /// ever connected to that host, so without this a request for one host
+    /// could wear another's binding and the prompt would name the wrong
+    /// host; and data that is not a userauth request at all is not what
+    /// `ssh` sends on a bound connection.
+    ///
+    /// Past the first hop the binding itself is the forwarded side's to
+    /// send, with a session id of its choosing: only a request that names
+    /// its server is held to the host the prompt shows. One that does not
+    /// is still signed — plenty of servers offer nothing else — and the
+    /// prompt says what it cannot vouch for.
+    fn login_for(&self, entry: &KeyEntry, data: &[u8]) -> Result<Login, AgentError> {
+        let Some(bound) = self.bindings.last() else {
+            return Ok(Login::default());
+        };
+        let public_key = entry.public.to_bytes().unwrap_or_else(unencodable);
+        match signing::userauth_request(data, &public_key, &bound.host_key) {
+            Some(userauth) if userauth.session_id == bound.session_id => {
+                if userauth.user.len() > MAX_NAME_BYTES {
+                    tracing::warn!(item = %entry.item_id, key = %entry.name,
+                        "refusing to sign: the request logs in as a name longer than \
+                         any account's");
+                    return Err(AgentError::Failure);
+                }
+                Ok(Login {
+                    user: Some(userauth.user.to_vec()),
+                    unverified_destination: self.bindings.len() > 1 && !userauth.host_bound,
+                })
+            }
+            Some(_) => {
+                tracing::warn!(item = %entry.item_id, key = %entry.name,
+                    host = %bound.host_fingerprint,
+                    "refusing to sign: the request is for a session other than the one \
+                     this connection is bound to");
+                Err(AgentError::Failure)
+            }
+            None => {
+                tracing::warn!(item = %entry.item_id, key = %entry.name,
+                    "refusing to sign: a bound connection asked for something other than \
+                     a userauth request");
+                Err(AgentError::Failure)
+            }
+        }
+    }
+
+    /// The namespace a request signs under, for the prompt.
+    ///
+    /// Off a bound connection anything is signed, so the prompt says which
+    /// kind of anything this is when the data says so itself. Only for a key
+    /// that is confirmed: with nothing shown and nothing remembered, a
+    /// namespace's length is no reason to refuse.
+    fn namespace_for(&self, entry: &KeyEntry, data: &[u8]) -> Result<Option<Vec<u8>>, AgentError> {
+        if entry.confirm
+            && self.bindings.is_empty()
+            && let Some(signed_under) = signing::sshsig_namespace(data)
+        {
+            if signed_under.len() > MAX_NAME_BYTES {
+                tracing::warn!(item = %entry.item_id, key = %entry.name,
+                    "refusing to sign: the request signs under a namespace longer than any \
+                     application's");
+                return Err(AgentError::Failure);
+            }
+            Ok(Some(signed_under.to_vec()))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Log how the request ended and answer it. `voided` is `settle` finding
+    /// the answer no longer covers the signature it was given for.
+    fn conclude(
+        &self,
+        entry: &KeyEntry,
+        signed: Result<Signature, String>,
+        voided: bool,
+    ) -> Result<Signature, AgentError> {
+        match signed {
+            // A signature that failed says why; an answer voided under it is
+            // beside the point.
+            Ok(_) if voided => {
+                tracing::warn!(item = %entry.item_id, key = %entry.name,
+                    "the vault locked during this request, so the remembered approval no \
+                     longer covers it — retry, and confirm");
+                Err(AgentError::Failure)
+            }
+            Ok(signature) => {
+                tracing::info!(item = %entry.item_id, key = %entry.name,
+                    algorithm = %signature.algorithm(), "signature issued");
+                if let Some(refresher) = &self.refresher {
+                    refresher.after_signature();
+                }
+                Ok(signature)
+            }
+            Err(reason) => {
+                // `reason` never contains key material — only error summaries.
+                tracing::warn!(item = %entry.item_id, key = %entry.name,
+                    "signature failed: {reason}");
+                Err(AgentError::Failure)
+            }
+        }
+    }
 }
 
 /// A public key that parsed cannot fail to encode, so this is excluded from
 /// coverage rather than pretended testable; an empty encoding matches no
 /// request, which refuses the signature.
-/// (`unwrap_or_else` dictates the by-value signature.)
 #[expect(
     clippy::needless_pass_by_value,
     reason = "unwrap_or_else requires FnOnce(ssh_key::Error)"
@@ -598,6 +730,15 @@ struct Asked<'a> {
     user: Option<&'a [u8]>,
     /// What it signs under, when it is no login.
     namespace: Option<&'a [u8]>,
+    unverified_destination: bool,
+}
+
+/// What a request on a bound connection says of the login it is for.
+#[derive(Default)]
+struct Login {
+    user: Option<Vec<u8>>,
+    /// The request is past the first hop and does not name its server, so
+    /// the host the prompt shows is the forwarded side's claim.
     unverified_destination: bool,
 }
 
@@ -688,75 +829,14 @@ impl Session for LpassAgent {
             return Err(AgentError::Failure);
         }
 
-        // On a bound connection, what is signed has to be a userauth request
-        // for the session bound last — OpenSSH's own rule. A binding is a
-        // host's signature over a session id, replayable by anyone who has
-        // ever connected to that host, so without this a request for one host
-        // could wear another's binding and the prompt would name the wrong
-        // host; and data that is not a userauth request at all is not what
-        // `ssh` sends on a bound connection.
-        //
-        // Past the first hop the binding itself is the forwarded side's to
-        // send, with a session id of its choosing: only a request that names
-        // its server is held to the host the prompt shows. One that does not
-        // is still signed — plenty of servers offer nothing else — and the
-        // prompt says what it cannot vouch for.
-        let mut unverified_destination = false;
-        // Whom the request logs in as, for the prompt.
-        let mut user = None;
-        if let Some(bound) = self.bindings.last() {
-            let public_key = entry.public.to_bytes().unwrap_or_else(unencodable);
-            match signing::userauth_request(&request.data, &public_key, &bound.host_key) {
-                Some(userauth) if userauth.session_id == bound.session_id => {
-                    if userauth.user.len() > MAX_NAME_BYTES {
-                        tracing::warn!(item = %entry.item_id, key = %entry.name,
-                            "refusing to sign: the request logs in as a name longer than \
-                             any account's");
-                        return Err(AgentError::Failure);
-                    }
-                    unverified_destination = self.bindings.len() > 1 && !userauth.host_bound;
-                    user = Some(userauth.user.to_vec());
-                }
-                Some(_) => {
-                    tracing::warn!(item = %entry.item_id, key = %entry.name,
-                        host = %bound.host_fingerprint,
-                        "refusing to sign: the request is for a session other than the one \
-                         this connection is bound to");
-                    return Err(AgentError::Failure);
-                }
-                None => {
-                    tracing::warn!(item = %entry.item_id, key = %entry.name,
-                        "refusing to sign: a bound connection asked for something other than \
-                         a userauth request");
-                    return Err(AgentError::Failure);
-                }
-            }
-        }
-
-        // Off a bound connection anything is signed, so the prompt says which
-        // kind of anything this is when the data says so itself. Only for a
-        // key that is confirmed: with nothing shown and nothing remembered, a
-        // namespace's length is no reason to refuse.
-        let namespace = if entry.confirm
-            && self.bindings.is_empty()
-            && let Some(signed_under) = signing::sshsig_namespace(&request.data)
-        {
-            if signed_under.len() > MAX_NAME_BYTES {
-                tracing::warn!(item = %entry.item_id, key = %entry.name,
-                    "refusing to sign: the request signs under a namespace longer than any \
-                     application's");
-                return Err(AgentError::Failure);
-            }
-            Some(signed_under.to_vec())
-        } else {
-            None
-        };
+        let login = self.login_for(entry, &request.data)?;
+        let namespace = self.namespace_for(entry, &request.data)?;
 
         let asked = Asked {
             entry,
-            user: user.as_deref(),
+            user: login.user.as_deref(),
             namespace: namespace.as_deref(),
-            unverified_destination,
+            unverified_destination: login.unverified_destination,
         };
         let answer = if entry.confirm {
             self.approval_for(&asked, &mut gate).await?
@@ -771,30 +851,7 @@ impl Session for LpassAgent {
             .approvals
             .settle(answer, fetch.asked, signed.is_ok())
             .is_err();
-        match signed {
-            // A signature that failed says why; an answer voided under it is
-            // beside the point.
-            Ok(_) if voided => {
-                tracing::warn!(item = %entry.item_id, key = %entry.name,
-                    "the vault locked during this request, so the remembered approval no \
-                     longer covers it — retry, and confirm");
-                Err(AgentError::Failure)
-            }
-            Ok(signature) => {
-                tracing::info!(item = %entry.item_id, key = %entry.name,
-                    algorithm = %signature.algorithm(), "signature issued");
-                if let Some(refresher) = &self.refresher {
-                    refresher.after_signature();
-                }
-                Ok(signature)
-            }
-            Err(reason) => {
-                // `reason` never contains key material — only error summaries.
-                tracing::warn!(item = %entry.item_id, key = %entry.name,
-                    "signature failed: {reason}");
-                Err(AgentError::Failure)
-            }
-        }
+        self.conclude(entry, signed, voided)
     }
 }
 

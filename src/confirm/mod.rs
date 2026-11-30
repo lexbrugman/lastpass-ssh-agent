@@ -153,7 +153,6 @@ impl Confirmer for TransportConfirmer {
                 tracing::info!(max, "the answer ran past what one can be, denying");
                 Decision::Deny
             }
-            // Not a refusal: nobody was asked.
             Err(Failure::Unavailable(why)) => {
                 tracing::warn!(
                     "the confirmation prompt could not be shown, so the signature is denied — \
@@ -165,7 +164,6 @@ impl Confirmer for TransportConfirmer {
     }
 }
 
-/// Build the confirmer selected by the config.
 pub fn from_config(config: &crate::config::Config) -> crate::error::Result<Arc<dyn Confirmer>> {
     Ok(match crate::prompt::from_config(config)? {
         None => Arc::new(NoConfirmer),
@@ -196,8 +194,7 @@ const MAX_HOPS_SHOWN: usize = 4;
 const MAX_PATH_CHARS: usize = 1000;
 
 /// Whether a request is one to stop and read: it came over a forwarded agent,
-/// or names a destination nothing holds it to. A transport that can show the
-/// difference does, so that the unusual request is the one that looks unusual.
+/// or names a destination nothing holds it to.
 pub fn needs_caution(ctx: &ConfirmContext) -> bool {
     ctx.unverified_destination || ctx.bindings.iter().any(|bind| bind.is_forwarding)
 }
@@ -334,9 +331,7 @@ pub fn describe_request(ctx: &ConfirmContext) -> String {
             "\nDestination: not stated by the client"
         });
     }
-    // Who is asking ahead of the way there: a forwarded peer decides how
-    // long that is, and this is the line a request from somewhere unexpected
-    // stands out by.
+    // Ahead of the way there, whose length a forwarded peer decides.
     let _ = write!(text, "\nFrom: {}", origin(ctx));
     let hops: Vec<String> = ctx
         .bindings

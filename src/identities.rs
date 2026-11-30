@@ -78,9 +78,7 @@ pub fn load(path: &Path) -> Result<Option<Remembered>> {
     };
     match decoded {
         Ok(remembered) => Ok(Some(remembered)),
-        // Nothing recoverable is in a file that will not decode, and the next
-        // successful scan replaces it — so it reads as absent rather than
-        // stopping a start over a file nobody needs.
+        // Absent, not an error: the module's second rule.
         Err(why) => {
             tracing::warn!(path = %path.display(),
                 "ignoring the remembered identities, which will not decode ({why})");
