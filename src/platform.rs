@@ -182,9 +182,14 @@ pub struct SessionScreen;
 #[async_trait::async_trait]
 impl crate::vaultlock::ScreenLock for SessionScreen {
     async fn is_locked(&self) -> Option<bool> {
+        // Off the runtime thread: the call waits on the window server, and
+        // `vaultlock` can only give up on a reading that lets it.
         #[cfg(target_os = "macos")]
         {
-            session_dictionary_says_locked()
+            crate::apple::blocking(|| Ok(session_dictionary_says_locked()))
+                .await
+                .ok()
+                .flatten()
         }
         #[cfg(target_os = "linux")]
         {

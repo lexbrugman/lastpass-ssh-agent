@@ -387,6 +387,11 @@ has locked. There is also nothing to read without logind — a container, or a
 plain `ssh` login — and the agent then logs that it is not watching instead of
 pretending to; the idle time below still applies.
 
+Once the watch is running, a state that stops being readable is not taken for
+an unlocked screen. A reading or two lost to logind restarting is waited out;
+after three in a row the master password is forgotten as it is for a lock,
+and the watch carries on for when the state can be read again.
+
 ### Being asked for the master password
 
 ```toml

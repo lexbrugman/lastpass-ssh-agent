@@ -9,15 +9,6 @@
 //! is no second source to cross-check against, so this reports what logind says
 //! and `vaultlock` decides what to do with it.
 
-/// The proxy, built on first use and then kept.
-///
-/// The probe runs every few seconds for the life of the process, so opening a
-/// connection and completing a D-Bus handshake per sample would be pure waste.
-/// A `None` in here is a connection that could not be made, and is not retried:
-/// the caller reports that as "cannot say", which stops the watch for good.
-static SESSION: tokio::sync::OnceCell<Option<LoginSessionProxy<'static>>> =
-    tokio::sync::OnceCell::const_new();
-
 /// One property on one object, which is the whole of what this needs.
 #[zbus::proxy(
     interface = "org.freedesktop.login1.Session",
@@ -39,14 +30,16 @@ trait LoginSession {
 
 /// The flag, or `None` when there is no bus, no logind or no session to ask
 /// about — a container, a plain ssh login, a machine without systemd.
+///
+/// A connection per reading, kept for none. The probe runs every few seconds
+/// and a handshake on a local socket costs next to nothing; a connection kept
+/// would be one to notice the death of and replace, and until that was done a
+/// bus that restarted would read as a screen nobody can vouch for.
 pub async fn locked_hint() -> Option<bool> {
-    SESSION
-        .get_or_init(|| async {
-            let bus = zbus::Connection::system().await.ok()?;
-            LoginSessionProxy::new(&bus).await.ok()
-        })
+    let bus = zbus::Connection::system().await.ok()?;
+    LoginSessionProxy::new(&bus)
         .await
-        .as_ref()?
+        .ok()?
         .locked_hint()
         .await
         .ok()
