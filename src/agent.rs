@@ -8,6 +8,7 @@ use ssh_key::{PrivateKey, Signature};
 use zeroize::Zeroizing;
 
 use crate::approvals::{Answer, Approvals};
+use crate::binding::{Bindings, RefusedBinding};
 use crate::confirm::{ConfirmContext, Confirmer, Decision, PeerInfo, SessionBinding};
 use crate::interaction::InteractionGate;
 use crate::keystore::{KeyEntry, Served};
@@ -48,13 +49,9 @@ pub struct LpassAgent {
     interaction: Arc<tokio::sync::Mutex<()>>,
     /// pid/uid of the connected client, filled in per session.
     peer: Option<PeerInfo>,
-    /// Hosts this connection has bound itself to, oldest hop first. Per
-    /// connection: a fresh session starts with none.
-    bindings: Vec<SessionBinding>,
-    /// Set when the first binding this connection sent was refused; see
-    /// `RefusedBinding`. Nothing binds after that, so a connection has
-    /// bindings or this, never both.
-    refused_binding: Option<RefusedBinding>,
+    /// Where this connection is bound. Per connection: a fresh session
+    /// starts unbound.
+    bindings: Bindings,
     /// The file the served identities may have been read from, so a signature
     /// that finds the vault contradicting it can discard it.
     remembered: Option<std::path::PathBuf>,
@@ -62,48 +59,6 @@ pub struct LpassAgent {
     /// vault is known to be reachable.
     refresher: Option<Arc<crate::refresh::Refresher>>,
 }
-
-/// What a connection's first binding said of the connection, when that
-/// binding was refused.
-///
-/// A refused binding is not the same as none. `ssh` binds every connection it
-/// opens before anything else can use it, and carries on when the agent says
-/// no — so on a connection it forwards, the binding is `ssh`'s to send but the
-/// far host's to fill, and that host can fill it with a key this agent
-/// refuses. Treated as unbound, its requests would then read as local ones:
-/// no hop, no forwarding warning, and anything signed.
-///
-/// The forwarding flag is what tells the two apart. It is `ssh`'s own byte,
-/// not the host's, and `ssh` sets it before the far side can send anything.
-#[derive(Clone, Copy)]
-enum RefusedBinding {
-    /// `ssh` was forwarding this connection onward, or the binding was too
-    /// malformed to say. Nothing is signed for it: where it leads is unknown.
-    Forwarded,
-    /// `ssh` was logging in to a host whose key could not be checked here.
-    /// Only `ssh` is on such a connection, so it signs as an unbound one
-    /// does — with a prompt that says so, and an approval that is not
-    /// remembered: `ConfirmContext::unchecked_host`.
-    Direct,
-}
-
-/// A forwarded connection is driven by whoever holds the far end, and they
-/// can mint a valid binding per host key they control. Without a ceiling
-/// they could grow this list — and every confirmation prompt built from it —
-/// without bound. OpenSSH's agent uses the same limit.
-const MAX_SESSION_BINDINGS: usize = 16;
-
-/// A session id is a key-exchange hash, at most 64 bytes; OpenSSH's agent
-/// allows twice that. Kept for the connection's life, so bounded, or a peer
-/// could fill memory one signed binding at a time.
-const MAX_SESSION_ID_BYTES: usize = 128;
-
-/// A host key is a few hundred bytes, and a certificate over one a few
-/// kilobytes even listing every name the host answers to; this allows far
-/// more. Kept for the connection's life as the session id is, and a
-/// certificate's text fields are the peer's to fill, so without a cap the
-/// binding limit would bound nothing.
-const MAX_HOST_KEY_BYTES: usize = 64 * 1024;
 
 /// The longest account name a request may log in as, or namespace it may sign
 /// under. Either is tens of bytes, and the longest account name any directory
@@ -136,8 +91,7 @@ impl LpassAgent {
             host_names,
             interaction: Arc::new(tokio::sync::Mutex::new(())),
             peer: None,
-            bindings: Vec::new(),
-            refused_binding: None,
+            bindings: Bindings::default(),
             remembered: None,
             refresher: None,
         }
@@ -195,157 +149,7 @@ impl LpassAgent {
             );
             return Response::Failure;
         }
-        self.bind_session(extension.details.as_ref())
-    }
-
-    /// Record where this connection is bound, so the confirmation prompt
-    /// can say whether a request reached us over a forwarded agent.
-    ///
-    /// `session-bind@openssh.com` is what OpenSSH sends on every connection:
-    /// the far host's key, the session id, and that host's signature over
-    /// it. Verifying the signature is what makes the hop trustworthy — an
-    /// unverifiable binding is refused rather than displayed, and what the
-    /// connection may do after that is `RefusedBinding`'s to say.
-    ///
-    /// Decoded by `signing::session_bind` rather than the library's type,
-    /// which reads the host key as a plain key: a host with a certificate
-    /// sends the certificate, and a binding refused for that would cost
-    /// every such host its connection.
-    fn bind_session(&mut self, details: &[u8]) -> Response {
-        if self.refused_binding.is_some() {
-            tracing::warn!(
-                "refusing a session binding: this connection already sent one that was refused"
-            );
-            return Response::Failure;
-        }
-        let Some(bind) = signing::session_bind(details) else {
-            tracing::warn!("refusing a malformed session binding");
-            return self.refuse_binding(true);
-        };
-        if bind.session_id.len() > MAX_SESSION_ID_BYTES {
-            tracing::warn!(
-                "refusing a session binding whose session id is longer than any key exchange \
-                 produces"
-            );
-            return self.refuse_binding(bind.is_forwarding);
-        }
-        if bind.host_key.len() > MAX_HOST_KEY_BYTES {
-            tracing::warn!(
-                "refusing a session binding whose host key is larger than any host sends"
-            );
-            return self.refuse_binding(bind.is_forwarding);
-        }
-        let host_key = match signing::bound_host_key(&bind) {
-            Ok(host_key) => host_key,
-            Err(e) => {
-                tracing::warn!("refusing a session binding: {e}");
-                return self.refuse_binding(bind.is_forwarding);
-            }
-        };
-        self.append_binding(&bind, &host_key)
-    }
-
-    /// Add a verified binding to this connection's chain, by OpenSSH's own
-    /// rules for what may follow one (`process_ext_session_bind`).
-    ///
-    /// A hop that is not forwarding the agent is the connection's
-    /// destination, and nothing binds after it. A binding seen before — the
-    /// same host key for the same session — is a replay and changes nothing.
-    /// The same session under another key is a peer rewriting the chain, and
-    /// is refused. A key seen before with a new session is a new connection
-    /// to a host already on the chain, and is appended like any other hop:
-    /// one wildcard host certificate serves many hosts under one key, and
-    /// `ssh -A a` then `ssh a` is a chain of two. Replaying a retained
-    /// binding this way buys a peer nothing: what it moves the connection to
-    /// is a signature for that session, which the same peer could have by
-    /// connecting to that host afresh — and the prompt names the host, warns
-    /// of the forwarding, and says so when the request does not hold the
-    /// signature to that host.
-    fn append_binding(
-        &mut self,
-        bind: &signing::SessionBindRequest<'_>,
-        host_key: &ssh_key::public::KeyData,
-    ) -> Response {
-        if self.bindings.last().is_some_and(|last| !last.is_forwarding) {
-            tracing::warn!(
-                "refusing a session binding: this connection is already bound to its \
-                 destination"
-            );
-            return Response::Failure;
-        }
-        let host_fingerprint = host_key.fingerprint(ssh_key::HashAlg::Sha256).to_string();
-        // Compared as the bytes the host sent, not by fingerprint: two
-        // certificates over one key are two host keys, and a request bound
-        // to the second has to find the second recorded.
-        if self
-            .bindings
-            .iter()
-            .any(|seen| seen.host_key == bind.host_key && seen.session_id == bind.session_id)
-        {
-            return Response::Success;
-        }
-        if self
-            .bindings
-            .iter()
-            .any(|seen| seen.session_id == bind.session_id)
-        {
-            tracing::warn!(
-                "refusing a session binding: this session is already bound to another host key"
-            );
-            return Response::Failure;
-        }
-        if self.bindings.len() >= MAX_SESSION_BINDINGS {
-            tracing::warn!(
-                "refusing a session binding: this connection already has \
-                 {MAX_SESSION_BINDINGS}"
-            );
-            return Response::Failure;
-        }
-        tracing::debug!(host = %host_fingerprint, forwarding = bind.is_forwarding,
-            "session bound");
-        self.bindings.push(SessionBinding {
-            host_fingerprint,
-            // Named when a signature is actually asked for; see `host_names`.
-            host_name: None,
-            is_forwarding: bind.is_forwarding,
-            session_id: bind.session_id.to_vec(),
-            host_key: bind.host_key.to_vec(),
-        });
-        Response::Success
-    }
-
-    /// Refuse a binding that could not be read or checked, and remember it if
-    /// it was the connection's first. One refused later changes nothing: the
-    /// bindings already accepted still say what may be signed.
-    const fn refuse_binding(&mut self, forwarding: bool) -> Response {
-        if self.bindings.is_empty() {
-            self.refused_binding = Some(if forwarding {
-                RefusedBinding::Forwarded
-            } else {
-                RefusedBinding::Direct
-            });
-        }
-        Response::Failure
-    }
-
-    /// This connection's bindings, each with the name `known_hosts` gives its
-    /// host key, so the prompt can say "github.com" instead of 43 characters
-    /// of base64.
-    async fn named_bindings(&self) -> Vec<SessionBinding> {
-        let mut bindings = self.bindings.clone();
-        let fingerprints = bindings
-            .iter()
-            .map(|bind| bind.host_fingerprint.clone())
-            .collect();
-        // Fewer names than bindings if the lookup gave up; zip stops at the
-        // shorter side and the rest keep their fingerprints.
-        for (bind, name) in bindings
-            .iter_mut()
-            .zip(self.host_names.names_for(fingerprints).await)
-        {
-            bind.host_name = name;
-        }
-        bindings
+        self.bindings.bind(extension.details.as_ref())
     }
 
     /// The vault has just contradicted what this agent advertises for one item,
@@ -512,7 +316,7 @@ impl LpassAgent {
             namespace: asked.namespace.map(<[u8]>::to_vec),
             unverified_destination: asked.unverified_destination,
             // only a direct login's refusal gets this far
-            unchecked_host: self.refused_binding.is_some(),
+            unchecked_host: self.bindings.refused().is_some(),
             ..ConfirmContext::new(asked.entry, self.peer, bindings)
         }
     }
@@ -546,7 +350,7 @@ impl LpassAgent {
         let entry = asked.entry;
         // The host lookup first: it can wait on the filesystem, and nothing
         // about it needs the user, so no other request should stand behind it.
-        let bindings = self.named_bindings().await;
+        let bindings = self.bindings.named(&self.host_names).await;
         let mut ctx = self.context_for(asked, bindings);
         let mut question = self.question_for(&ctx);
         // Asked again once the gate is held: a second request with the same
@@ -618,7 +422,7 @@ impl LpassAgent {
     /// is still signed — plenty of servers offer nothing else — and the
     /// prompt says what it cannot vouch for.
     fn login_for(&self, entry: &KeyEntry, data: &[u8]) -> Result<Login, AgentError> {
-        let Some(bound) = self.bindings.last() else {
+        let Some(bound) = self.bindings.chain().last() else {
             return Ok(Login::default());
         };
         let public_key = entry.public.to_bytes().unwrap_or_else(unencodable);
@@ -632,7 +436,7 @@ impl LpassAgent {
                 }
                 Ok(Login {
                     user: Some(userauth.user.to_vec()),
-                    unverified_destination: self.bindings.len() > 1 && !userauth.host_bound,
+                    unverified_destination: self.bindings.chain().len() > 1 && !userauth.host_bound,
                 })
             }
             Some(_) => {
@@ -659,7 +463,7 @@ impl LpassAgent {
     /// namespace's length is no reason to refuse.
     fn namespace_for(&self, entry: &KeyEntry, data: &[u8]) -> Result<Option<Vec<u8>>, AgentError> {
         if entry.confirm
-            && self.bindings.is_empty()
+            && self.bindings.chain().is_empty()
             && let Some(signed_under) = signing::sshsig_namespace(data)
         {
             if signed_under.len() > MAX_NAME_BYTES {
@@ -822,7 +626,7 @@ impl Session for LpassAgent {
             return Err(AgentError::Failure);
         };
 
-        if matches!(self.refused_binding, Some(RefusedBinding::Forwarded)) {
+        if matches!(self.bindings.refused(), Some(RefusedBinding::Forwarded)) {
             tracing::warn!(item = %entry.item_id, key = %entry.name,
                 "refusing to sign: this connection is forwarded through a host whose \
                  binding was refused, so where the request comes from is unknown");
@@ -859,6 +663,7 @@ impl Session for LpassAgent {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+    use crate::binding::{MAX_HOST_KEY_BYTES, MAX_SESSION_BINDINGS, MAX_SESSION_ID_BYTES};
     use crate::config::Config;
     use crate::confirm::NoConfirmer;
     use crate::keystore::KeyStore;
@@ -2445,13 +2250,13 @@ mod tests {
             .await
             .unwrap();
         assert_matches!(response, Response::Success, "{response:?}");
-        assert_eq!(agent.bindings.len(), 1);
-        assert_eq!(agent.bindings[0].session_id, b"cert-session");
-        assert!(agent.bindings[0].is_forwarding);
+        assert_eq!(agent.bindings.chain().len(), 1);
+        assert_eq!(agent.bindings.chain()[0].session_id, b"cert-session");
+        assert!(agent.bindings.chain()[0].is_forwarding);
         // named by the key inside the certificate, which is what known_hosts
         // could record and what the fingerprint of a plain host would be
         assert_eq!(
-            agent.bindings[0].host_fingerprint,
+            agent.bindings.chain()[0].host_fingerprint,
             host.public_key()
                 .fingerprint(ssh_key::HashAlg::Sha256)
                 .to_string()
@@ -2838,9 +2643,9 @@ mod tests {
                 Response::Success
             );
         }
-        assert_eq!(agent.bindings.len(), 2);
-        assert_eq!(agent.bindings[0].session_id, b"same-host");
-        assert_eq!(agent.bindings[1].session_id, b"same-host-again");
+        assert_eq!(agent.bindings.chain().len(), 2);
+        assert_eq!(agent.bindings.chain()[0].session_id, b"same-host");
+        assert_eq!(agent.bindings.chain()[1].session_id, b"same-host-again");
 
         // a session already bound cannot be claimed by another host key
         let other = PrivateKey::random(&mut rand_core::OsRng, ssh_key::Algorithm::Ed25519).unwrap();
@@ -2851,7 +2656,7 @@ mod tests {
                 .unwrap(),
             Response::Failure
         );
-        assert_eq!(agent.bindings.len(), 2);
+        assert_eq!(agent.bindings.chain().len(), 2);
 
         // distinct forwarding hops accumulate only up to our own cap
         for hop in 0..MAX_SESSION_BINDINGS + 4 {
@@ -2862,7 +2667,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        assert_eq!(agent.bindings.len(), MAX_SESSION_BINDINGS);
+        assert_eq!(agent.bindings.chain().len(), MAX_SESSION_BINDINGS);
     }
 
     #[tokio::test]
@@ -2894,8 +2699,11 @@ mod tests {
                 Response::Failure
             );
         }
-        assert_eq!(agent.bindings.len(), 2);
-        assert_eq!(agent.bindings.last().unwrap().session_id, b"the-end");
+        assert_eq!(agent.bindings.chain().len(), 2);
+        assert_eq!(
+            agent.bindings.chain().last().unwrap().session_id,
+            b"the-end"
+        );
     }
 
     #[tokio::test]
@@ -2921,7 +2729,7 @@ mod tests {
             .unwrap(),
         );
         assert_matches!(agent.handle(forged).await.unwrap(), Response::Failure);
-        assert!(agent.bindings.is_empty());
+        assert!(agent.bindings.chain().is_empty());
 
         // The binding said the connection is forwarded, and that much is
         // `ssh`'s word rather than the host's: with no host to show, nothing
@@ -2942,7 +2750,7 @@ mod tests {
             .await
             .unwrap();
         assert_matches!(response, Response::Failure);
-        assert!(agent.bindings.is_empty());
+        assert!(agent.bindings.chain().is_empty());
         let response = agent
             .handle(Request::SignRequest(sign_request(
                 ED25519_PUB,
@@ -3027,7 +2835,7 @@ mod tests {
             .await
             .unwrap();
         assert_matches!(response, Response::Failure);
-        assert!(agent.bindings.is_empty());
+        assert!(agent.bindings.chain().is_empty());
     }
 
     #[tokio::test]
@@ -3043,7 +2851,7 @@ mod tests {
         assert_matches!(response, Response::Failure);
 
         // still bound where it was, and still signing for that session
-        assert_eq!(agent.bindings.len(), 1);
+        assert_eq!(agent.bindings.chain().len(), 1);
         let response = agent
             .handle(Request::SignRequest(sign_request(
                 ED25519_PUB,
@@ -3077,9 +2885,9 @@ mod tests {
             .await
             .unwrap();
         assert_matches!(response, Response::Success, "{response:?}");
-        assert!(agent.bindings[0].is_forwarding);
+        assert!(agent.bindings.chain()[0].is_forwarding);
         assert_eq!(
-            agent.bindings[0].host_fingerprint,
+            agent.bindings.chain()[0].host_fingerprint,
             "SHA256:0WfFJFesqXKxE3C4SGTzZ/+mb3AzYvhjoxgKemT4FQw"
         );
     }
@@ -3149,11 +2957,11 @@ mod tests {
                 matches!(response, Response::Failure),
                 "{case}: {response:?}"
             );
-            assert!(agent.bindings.is_empty(), "{case}");
+            assert!(agent.bindings.chain().is_empty(), "{case}");
             // every one of them claimed a forwarded connection, or was too
             // malformed to claim anything
             assert!(
-                matches!(agent.refused_binding, Some(RefusedBinding::Forwarded)),
+                matches!(agent.bindings.refused(), Some(RefusedBinding::Forwarded)),
                 "{case}"
             );
         }

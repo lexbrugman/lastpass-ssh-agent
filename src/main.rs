@@ -12,6 +12,7 @@ mod approvals;
 #[cfg(target_os = "macos")]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod apple;
+mod binding;
 mod cli;
 mod commands;
 mod config;
