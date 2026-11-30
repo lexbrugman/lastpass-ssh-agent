@@ -122,6 +122,19 @@ impl Approvals {
         self.epoch.unlocks()
     }
 
+    /// The vault was found locked under an answer honoured from `epoch`.
+    ///
+    /// While that epoch is still running nobody has asked for the master
+    /// password, so the lock is news and ends it here: the answer is not
+    /// honoured again, and the request is asked afresh before the vault is
+    /// opened for it. Once the epoch has moved, some other request has asked
+    /// since, and what was approved after that stands.
+    pub fn found_locked_in(&self, epoch: u64) {
+        if epoch == self.epoch.current() {
+            self.epoch.bump();
+        }
+    }
+
     /// What a request's answer comes to once its vault work is done.
     ///
     /// An answer honoured from memory covers the request only if the vault
@@ -219,6 +232,26 @@ mod tests {
         // and is a lock, there and then
         assert_eq!(approvals.epoch(), 2);
         assert_eq!(approvals.remembered_in("other"), None);
+    }
+
+    #[test]
+    fn a_vault_found_locked_ends_the_epoch_an_answer_came_from_and_no_other() {
+        let epoch = Arc::new(LockEpoch::default());
+        let approvals = Approvals::new(true, epoch);
+        approvals.remember_in("q".into(), 0);
+
+        // locked under an answer from the epoch still running: that is how
+        // the lock is learned of, and the answer is over
+        approvals.found_locked_in(0);
+        assert_eq!(approvals.epoch(), 1);
+        assert_eq!(approvals.remembered_in("q"), None);
+
+        // locked under an answer from an epoch already ended: someone else
+        // learned of it first, and what was approved since then stands
+        approvals.remember_in("q".into(), 1);
+        approvals.found_locked_in(0);
+        assert_eq!(approvals.epoch(), 1);
+        assert_eq!(approvals.remembered_in("q"), Some(1));
     }
 
     #[test]

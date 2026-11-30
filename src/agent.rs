@@ -352,36 +352,72 @@ impl LpassAgent {
              serve what the vault holds");
     }
 
-    /// The private key's bytes from the vault, and whether the vault had to
-    /// be asked for the master password on the way.
-    async fn fetch_private_key(&self, entry: &KeyEntry, gate: &mut InteractionGate) -> Fetch {
+    /// The private key's bytes from the vault, and the answer the request
+    /// holds by the time they are fetched — which is not always the one it
+    /// came with.
+    async fn fetch_private_key(
+        &self,
+        asked: &Asked<'_>,
+        mut answer: Answer,
+        gate: &mut InteractionGate,
+    ) -> Result<(Answer, Fetch), AgentError> {
+        let entry = asked.entry;
         // Without asking first, and without the gate: with the password held,
         // or the vault open in a shell, this is the whole fetch, and requests
         // that never reach the user run side by side. Only a vault found
-        // locked is asked — under the gate, because a master-password prompt
-        // is an interaction like any other, and the gate is what keeps it off
-        // a screen another request's dialog is on.
-        match self
-            .lpass
-            .show_field(&entry.item_id, "Private Key", Access::Signing)
-            .await
-        {
-            Err(crate::lpass::LpassError::Locked) => {
-                gate.enter().await;
-                // With the gate held, an ask counted here can only be this
-                // request's own.
-                let before = self.approvals.unlocks();
-                let key = self
-                    .lpass
-                    .show_field(&entry.item_id, "Private Key", Access::Asking)
-                    .await;
-                Fetch {
-                    key,
-                    asked: self.approvals.unlocks() != before,
-                }
+        // locked is asked — and never on the strength of an answer from
+        // memory. That was given while the vault was open, and the lock ends
+        // it the moment it is seen, before any wait: the request gets a new
+        // answer and looks again. So a no leaves the vault as locked as it
+        // was found, nobody is asked for the master password by a request
+        // that could not have used it, and one that went on a yes given to
+        // another while it waited still does not ask.
+        loop {
+            let unasked = self
+                .lpass
+                .show_field(&entry.item_id, "Private Key", Access::Signing)
+                .await;
+            if !matches!(unasked, Err(crate::lpass::LpassError::Locked)) {
+                return Ok((
+                    answer,
+                    Fetch {
+                        key: unasked,
+                        asked: false,
+                    },
+                ));
             }
-            key => Fetch { key, asked: false },
+            let Answer::Remembered(epoch) = answer else {
+                break;
+            };
+            self.approvals.found_locked_in(epoch);
+            tracing::info!(item = %entry.item_id, key = %entry.name,
+                "the vault has locked since this was approved, so it is asked again before \
+                 the vault is opened");
+            answer = self.approval_for(asked, gate).await?;
+            // A yes given just now may ask, and its request holds the gate
+            // already. One from memory was given to another request while
+            // this one waited, and the vault is probably open: look again.
+            if !matches!(answer, Answer::Remembered(_)) {
+                break;
+            }
         }
+        // Under the gate, because a master-password prompt is an interaction
+        // like any other, and the gate is what keeps it off a screen another
+        // request's dialog is on. With it held, an ask counted here can only
+        // be this request's own.
+        gate.enter().await;
+        let before = self.approvals.unlocks();
+        let key = self
+            .lpass
+            .show_field(&entry.item_id, "Private Key", Access::Asking)
+            .await;
+        Ok((
+            answer,
+            Fetch {
+                key,
+                asked: self.approvals.unlocks() != before,
+            },
+        ))
     }
 
     /// Everything that touches the private key, in one place.
@@ -462,18 +498,21 @@ impl LpassAgent {
     /// A denial ends the request here.
     async fn approval_for(
         &self,
-        entry: &KeyEntry,
-        user: Option<Vec<u8>>,
-        namespace: Option<Vec<u8>>,
-        unverified_destination: bool,
+        asked: &Asked<'_>,
         gate: &mut InteractionGate,
     ) -> Result<Answer, AgentError> {
+        let Asked {
+            entry,
+            user,
+            namespace,
+            unverified_destination,
+        } = *asked;
         // The host lookup first: it can wait on the filesystem, and nothing
         // about it needs the user, so no other request should stand behind it.
         let bindings = self.named_bindings().await;
         let describe = |bindings| ConfirmContext {
-            user: user.clone(),
-            namespace: namespace.clone(),
+            user: user.map(<[u8]>::to_vec),
+            namespace: namespace.map(<[u8]>::to_vec),
             unverified_destination,
             // only a direct login's refusal gets this far
             unchecked_host: self.refused_binding.is_some(),
@@ -500,9 +539,9 @@ impl LpassAgent {
         // put a second prompt up for an answer just given. The context is
         // rebuilt there too, so what the prompt shows and what is remembered
         // are one snapshot of the requester, taken now rather than before
-        // the wait. A request answered from memory takes no gate here, and
-        // the one wait it can still meet — the vault turning out locked
-        // under it — voids that answer when the request settles.
+        // the wait. A request answered from memory takes no gate here; the
+        // vault turning out locked under it ends that answer, and `sign`
+        // comes back here for a new one before the vault is opened.
         let mut answered = remembered(&question);
         if answered.is_none() {
             gate.enter().await;
@@ -549,6 +588,17 @@ impl LpassAgent {
 fn unencodable(e: ssh_key::Error) -> Vec<u8> {
     tracing::warn!("cannot encode the advertised public key: {e}");
     Vec::new()
+}
+
+/// What a request asks to have signed, as far as the user is told of it.
+#[derive(Clone, Copy)]
+struct Asked<'a> {
+    entry: &'a KeyEntry,
+    /// Whom the request logs in as, when it is a login that says.
+    user: Option<&'a [u8]>,
+    /// What it signs under, when it is no login.
+    namespace: Option<&'a [u8]>,
+    unverified_destination: bool,
 }
 
 /// What fetching a private key came to.
@@ -702,14 +752,18 @@ impl Session for LpassAgent {
             None
         };
 
+        let asked = Asked {
+            entry,
+            user: user.as_deref(),
+            namespace: namespace.as_deref(),
+            unverified_destination,
+        };
         let answer = if entry.confirm {
-            self.approval_for(entry, user, namespace, unverified_destination, &mut gate)
-                .await?
+            self.approval_for(&asked, &mut gate).await?
         } else {
             Answer::NotNeeded
         };
-
-        let fetch = self.fetch_private_key(entry, &mut gate).await;
+        let (answer, fetch) = self.fetch_private_key(&asked, answer, &mut gate).await?;
         let signed = self
             .sign_with(entry, fetch.key, &request.data, request.flags, &mut gate)
             .await;
@@ -1171,15 +1225,15 @@ mod tests {
         );
 
         // answered from memory, then the vault turns out locked under it:
-        // refused, not signed
+        // asked afresh before the vault is opened, and signed on that yes
         on_fetch(OnFetch::Ask);
-        assert!(agent.sign(sign(b"three")).await.is_err());
+        agent.sign(sign(b"three")).await.unwrap();
         assert_eq!(
             *asked.0.lock().unwrap(),
-            1,
-            "never asked, so not silently confirmed"
+            2,
+            "not signed on the answer the lock had ended"
         );
-        // the retry is in the new epoch: asked, and signed
+        // and that yes, given across the unlock, is the one remembered now
         on_fetch(OnFetch::Nothing);
         agent.sign(sign(b"four")).await.unwrap();
         assert_eq!(*asked.0.lock().unwrap(), 2);
@@ -1198,15 +1252,174 @@ mod tests {
         assert_eq!(*asked.0.lock().unwrap(), 4);
 
         // a prompt dismissed leaves the vault as locked as it was found, and
-        // ends what was approved before just the same: the request fails, and
-        // the next one asks even once the vault is open again
+        // ends what was approved before just the same: the request is asked
+        // afresh, fails at the prompt, and the next one asks again even once
+        // the vault is open — once for the lock found, once for the ask
         on_fetch(OnFetch::AskAndFail);
         let before = epoch.current();
         assert!(agent.sign(sign(b"eight")).await.is_err());
-        assert_eq!(epoch.current(), before + 1);
+        assert_eq!(*asked.0.lock().unwrap(), 5);
+        assert_eq!(epoch.current(), before + 2);
         on_fetch(OnFetch::Nothing);
         agent.sign(sign(b"nine")).await.unwrap();
-        assert_eq!(*asked.0.lock().unwrap(), 5);
+        assert_eq!(*asked.0.lock().unwrap(), 6);
+    }
+
+    /// Approves once and denies from then on, counting how often it was asked.
+    #[derive(Default)]
+    struct OnceThenDeny(std::sync::Mutex<usize>);
+    #[async_trait::async_trait]
+    impl Confirmer for OnceThenDeny {
+        async fn confirm(&self, _ctx: &ConfirmContext) -> Decision {
+            let mut asked = self.0.lock().unwrap();
+            *asked += 1;
+            if *asked == 1 {
+                Decision::Approve
+            } else {
+                Decision::Deny
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_no_to_a_request_that_found_the_vault_locked_leaves_it_locked() {
+        init_tracing();
+        let vault = Arc::new(MockLpass::logged_in().with_ed25519("1"));
+        let config: Config = toml::from_str("[[keys]]\nid = \"1\"").unwrap();
+        let store = Served::new(
+            KeyStore::load(&*vault, &config.keys, &config)
+                .await
+                .unwrap(),
+        );
+        let epoch = Arc::new(crate::approvals::LockEpoch::default());
+        let mode = Arc::new(std::sync::Mutex::new(OnFetch::Nothing));
+        let client: Arc<dyn LpassClient> = Arc::new(LockingOnFetch {
+            vault,
+            epoch: epoch.clone(),
+            mode: mode.clone(),
+        });
+        let confirmer = Arc::new(OnceThenDeny::default());
+        let mut agent = LpassAgent::new(
+            store,
+            client.clone(),
+            confirmer.clone(),
+            Arc::new(Unlocker::new(client, Arc::new(NoPrompt))),
+            no_host_names(),
+        )
+        .with_approvals(Arc::new(Approvals::new(true, epoch.clone())))
+        .with_peer(Some(PeerInfo {
+            pid: Some(std::process::id().cast_signed()),
+            uid: 501,
+        }));
+
+        // approved with the vault open, and remembered
+        agent
+            .sign(sign_request(ED25519_PUB, b"one", 0))
+            .await
+            .unwrap();
+
+        // The vault locks unseen. The next request is answered from memory,
+        // finds it locked, and is asked again — before anyone is asked for
+        // the master password, so a no ends it with the vault still shut.
+        *mode.lock().unwrap() = OnFetch::Ask;
+        assert!(
+            agent
+                .sign(sign_request(ED25519_PUB, b"two", 0))
+                .await
+                .is_err()
+        );
+        assert_eq!(*confirmer.0.lock().unwrap(), 2);
+        assert_eq!(
+            epoch.unlocks(),
+            0,
+            "the master password was never asked for"
+        );
+    }
+
+    /// A vault found locked by a request whose answer came from memory —
+    /// after some other request had asked for the master password and been
+    /// approved for the same thing, which `meanwhile` stands for.
+    struct LockedAfterAnotherAsked {
+        vault: Arc<MockLpass>,
+        found: std::sync::atomic::AtomicBool,
+        meanwhile: Box<dyn Fn() + Send + Sync>,
+    }
+    #[async_trait::async_trait]
+    impl LpassClient for LockedAfterAnotherAsked {
+        async fn show_field(
+            &self,
+            item_id: &str,
+            field: &str,
+            access: Access,
+        ) -> Result<Zeroizing<Vec<u8>>, crate::lpass::LpassError> {
+            if !self.found.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                (self.meanwhile)();
+                return Err(crate::lpass::LpassError::Locked);
+            }
+            self.vault.show_field(item_id, field, access).await
+        }
+        async fn ls(
+            &self,
+            access: Access,
+        ) -> Result<Vec<crate::lpass::ItemSummary>, crate::lpass::LpassError> {
+            self.vault.ls(access).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_that_waited_out_anothers_unlock_goes_on_the_yes_given_there() {
+        init_tracing();
+        let vault = Arc::new(MockLpass::logged_in().with_ed25519("1"));
+        let config: Config = toml::from_str("[[keys]]\nid = \"1\"").unwrap();
+        let store = Served::new(
+            KeyStore::load(&*vault, &config.keys, &config)
+                .await
+                .unwrap(),
+        );
+        let peer = Some(PeerInfo {
+            pid: Some(std::process::id().cast_signed()),
+            uid: 501,
+        });
+        let question = crate::confirm::approval_question(&ConfirmContext::new(
+            store.current().entries().next().unwrap(),
+            peer,
+            Vec::new(),
+        ))
+        .unwrap();
+        let epoch = Arc::new(crate::approvals::LockEpoch::default());
+        let approvals = Arc::new(Approvals::new(true, epoch.clone()));
+        // approved while a shell had the vault open
+        approvals.remember_in(question.clone(), 0);
+        let client = Arc::new(LockedAfterAnotherAsked {
+            vault,
+            found: std::sync::atomic::AtomicBool::new(false),
+            meanwhile: {
+                let approvals = approvals.clone();
+                Box::new(move || {
+                    epoch.asked();
+                    approvals.remember_in(question.clone(), 1);
+                })
+            },
+        });
+        let confirmer = Arc::new(CountingConfirmer::default());
+        let mut agent = LpassAgent::new(
+            store,
+            client.clone(),
+            confirmer.clone(),
+            Arc::new(Unlocker::new(client, Arc::new(NoPrompt))),
+            no_host_names(),
+        )
+        .with_approvals(approvals.clone())
+        .with_peer(peer);
+
+        // The same question was put, and answered, by the request that did
+        // the unlocking: this one is not asked it a second time.
+        agent
+            .sign(sign_request(ED25519_PUB, b"waited", 0))
+            .await
+            .unwrap();
+        assert_eq!(*confirmer.0.lock().unwrap(), 0);
+        assert_eq!(approvals.epoch(), 1, "the lock was already known of");
     }
 
     #[tokio::test]

@@ -600,8 +600,9 @@ which session it is for: one that sends no binding, such as OpenSSH before
 8.9, names no hosts and no user to the agent) — until the vault locks: the screen locks, the master
 password goes unused for `master_password_idle_secs`, the agent has to ask for
 it again for any reason, or the agent stops. (A vault your shell unlocked
-expires without telling the agent; the request that finds it locked asks for
-the master password, and approvals end there.) A
+expires without telling the agent; approvals end with the request that finds
+it locked, which is asked again before it asks for the master password — a no
+leaves the vault shut.) A
 `git push` from your editor then costs one prompt per unlock rather than one
 per push. The prompt says when its answer will be kept: *Allow is remembered
 until the vault locks.*
