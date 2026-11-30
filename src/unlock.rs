@@ -243,45 +243,7 @@ pub async fn expire_when_idle(unlock: Arc<Unlock>, every: Duration) {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use crate::passphrase::{PassphraseRequest, PromptError};
-
-    /// Answers with a fixed secret and counts the asking.
-    struct FakePrompt {
-        answer: Option<&'static [u8]>,
-        asked: std::sync::Mutex<usize>,
-    }
-
-    impl FakePrompt {
-        fn answering(secret: &'static [u8]) -> Arc<Self> {
-            Arc::new(Self {
-                answer: Some(secret),
-                asked: std::sync::Mutex::new(0),
-            })
-        }
-        fn refusing() -> Arc<Self> {
-            Arc::new(Self {
-                answer: None,
-                asked: std::sync::Mutex::new(0),
-            })
-        }
-        fn asked(&self) -> usize {
-            *self.asked.lock().unwrap()
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl PassphrasePrompt for FakePrompt {
-        async fn prompt(
-            &self,
-            _request: &PassphraseRequest,
-        ) -> Result<Zeroizing<Vec<u8>>, PromptError> {
-            *self.asked.lock().unwrap() += 1;
-            self.answer.map_or_else(
-                || Err(PromptError::Cancelled),
-                |secret| Ok(Zeroizing::new(secret.to_vec())),
-            )
-        }
-    }
+    use crate::testutil::FakePrompt;
 
     /// A store keeping whatever it was last handed, counting the asking.
     struct FakeStore {

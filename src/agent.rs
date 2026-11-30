@@ -674,37 +674,7 @@ mod tests {
     use ssh_agent_lib::proto::signature as sigflag;
     use std::assert_matches;
 
-    /// Types a fixed passphrase and counts how often it was asked, so a test
-    /// can prove the vault took precedence.
-    #[derive(Default)]
-    struct TypedPassphrase {
-        secret: Vec<u8>,
-        calls: std::sync::Mutex<usize>,
-    }
-
-    impl TypedPassphrase {
-        fn new(secret: &[u8]) -> Arc<Self> {
-            Arc::new(Self {
-                secret: secret.to_vec(),
-                calls: std::sync::Mutex::new(0),
-            })
-        }
-        fn was_asked(&self) -> bool {
-            *self.calls.lock().unwrap() > 0
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl PassphrasePrompt for TypedPassphrase {
-        async fn prompt(
-            &self,
-            _request: &PassphraseRequest,
-        ) -> Result<Zeroizing<Vec<u8>>, PromptError> {
-            *self.calls.lock().unwrap() += 1;
-            Ok(Zeroizing::new(self.secret.clone()))
-        }
-    }
-
+    use crate::testutil::FakePrompt;
     use crate::testutil::fixtures::*;
 
     fn init_tracing() {
@@ -1495,7 +1465,7 @@ mod tests {
         // prompt for a signature that is refused regardless, and in `keychain`
         // mode saving it would overwrite the passphrase of the key still being
         // advertised.
-        let prompt = TypedPassphrase::new(b"fixture-passphrase");
+        let prompt = FakePrompt::answering(b"fixture-passphrase");
         let client = MockLpass::logged_in()
             .with_ed25519_public("1")
             // encrypted, and a different key from the advertised one
@@ -1523,7 +1493,7 @@ mod tests {
         // The round count is the vault item's to choose and the derivation
         // blocks every other request, so the refusal has to come before the
         // passphrase is resolved — which is also before anything is derived.
-        let prompt = TypedPassphrase::new(b"fixture-passphrase");
+        let prompt = FakePrompt::answering(b"fixture-passphrase");
         let client = MockLpass::logged_in()
             .with_field("1", "Public Key", ED25519_SLOW_KDF_PUB.as_bytes())
             .with_field("1", "Private Key", ED25519_SLOW_KDF.as_bytes());
@@ -1788,11 +1758,7 @@ mod tests {
 
     /// An agent serving the passphrase-protected fixture, with whatever
     /// `Passphrase` field and config the case needs.
-    async fn pw_agent(
-        stored: Option<&[u8]>,
-        config: &str,
-        prompt: &Arc<TypedPassphrase>,
-    ) -> LpassAgent {
+    async fn pw_agent(stored: Option<&[u8]>, config: &str, prompt: &Arc<FakePrompt>) -> LpassAgent {
         let mut client = MockLpass::logged_in()
             .with_field("1", "Public Key", ED25519_PW_PUB.as_bytes())
             .with_field("1", "Private Key", ED25519_PW.as_bytes());
@@ -1808,7 +1774,7 @@ mod tests {
     async fn an_empty_passphrase_field_is_typed_instead_and_signs() {
         // The point of the feature: the passphrase lives nowhere but the
         // user's head, and the encrypted key alone sits in the vault.
-        let prompt = TypedPassphrase::new(b"fixture-passphrase");
+        let prompt = FakePrompt::answering(b"fixture-passphrase");
         let mut agent = pw_agent(None, PW_KEY, &prompt).await;
         let sig = agent
             .sign(sign_request(ED25519_PW_PUB, b"payload", 0))
@@ -1824,7 +1790,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_wrongly_typed_passphrase_fails_the_signature() {
-        let prompt = TypedPassphrase::new(b"not the passphrase");
+        let prompt = FakePrompt::answering(b"not the passphrase");
         let mut agent = pw_agent(None, PW_KEY, &prompt).await;
         assert!(
             agent
@@ -1837,7 +1803,7 @@ mod tests {
 
     #[tokio::test]
     async fn error_mode_refuses_without_ever_asking() {
-        let prompt = TypedPassphrase::new(b"fixture-passphrase");
+        let prompt = FakePrompt::answering(b"fixture-passphrase");
         let mut agent = pw_agent(
             None,
             "confirm = \"off\"\npassphrase_fallback = \"error\"\n[[keys]]\nid = \"1\"",
@@ -1855,7 +1821,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_per_key_fallback_overrides_the_global_one() {
-        let prompt = TypedPassphrase::new(b"fixture-passphrase");
+        let prompt = FakePrompt::answering(b"fixture-passphrase");
         let mut agent = pw_agent(
             None,
             "confirm = \"off\"\npassphrase_fallback = \"prompt\"\n\
@@ -1876,7 +1842,7 @@ mod tests {
     async fn a_populated_field_wins_over_the_prompt() {
         // The vault field is authoritative: a populated one is used, and
         // nothing is asked.
-        let prompt = TypedPassphrase::new(b"would be wrong");
+        let prompt = FakePrompt::answering(b"would be wrong");
         let mut agent = pw_agent(Some(b"fixture-passphrase"), PW_KEY, &prompt).await;
         assert!(
             agent
@@ -1891,7 +1857,7 @@ mod tests {
     async fn a_wrong_field_fails_rather_than_falling_through_to_the_prompt() {
         // Fallback happens on absence, never on failure. Otherwise anything
         // able to draw a prompt could override a passphrase the vault pins.
-        let prompt = TypedPassphrase::new(b"fixture-passphrase");
+        let prompt = FakePrompt::answering(b"fixture-passphrase");
         let mut agent = pw_agent(Some(b"wrong but present"), PW_KEY, &prompt).await;
         assert!(
             agent
@@ -2122,7 +2088,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_unencrypted_key_resolves_no_passphrase_at_all() {
-        let prompt = TypedPassphrase::new(b"never needed");
+        let prompt = FakePrompt::answering(b"never needed");
         let client = Arc::new(MockLpass::logged_in().with_ed25519("1"));
         let mut agent = agent_over(
             client.clone(),

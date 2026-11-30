@@ -241,6 +241,7 @@ pub fn default_store() -> std::sync::Arc<dyn MasterPasswordStore> {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+    use crate::testutil::FakePrompt;
 
     /// A store with whatever answer the case needs, recording what it is asked
     /// to keep.
@@ -286,49 +287,11 @@ mod tests {
         }
     }
 
-    /// Answers with a fixed secret, or refuses, and counts the asking.
-    struct FakePrompt {
-        answer: Option<&'static [u8]>,
-        asked: std::sync::Mutex<usize>,
-    }
-
-    impl FakePrompt {
-        fn answering(secret: &'static [u8]) -> Self {
-            Self {
-                answer: Some(secret),
-                asked: std::sync::Mutex::new(0),
-            }
-        }
-        fn refusing() -> Self {
-            Self {
-                answer: None,
-                asked: std::sync::Mutex::new(0),
-            }
-        }
-        fn asked(&self) -> usize {
-            *self.asked.lock().unwrap()
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl PassphrasePrompt for FakePrompt {
-        async fn prompt(
-            &self,
-            _request: &PassphraseRequest,
-        ) -> std::result::Result<Zeroizing<Vec<u8>>, crate::passphrase::PromptError> {
-            *self.asked.lock().unwrap() += 1;
-            self.answer.map_or_else(
-                || Err(crate::passphrase::PromptError::Cancelled),
-                |secret| Ok(Zeroizing::new(secret.to_vec())),
-            )
-        }
-    }
-
     #[tokio::test]
     async fn a_kept_master_password_is_used_without_asking() {
         let store = FakeStore::holding(Ok(Some(b"from the enclave")));
         let prompt = FakePrompt::answering(b"typed");
-        let (secret, from) = resolve(MasterPassword::TouchId, &store, &prompt)
+        let (secret, from) = resolve(MasterPassword::TouchId, &store, &*prompt)
             .await
             .unwrap();
         assert_eq!(&*secret, b"from the enclave");
@@ -342,7 +305,7 @@ mod tests {
         // The first unlock after every start.
         let store = FakeStore::holding(Ok(None));
         let prompt = FakePrompt::answering(b"typed");
-        let (secret, from) = resolve(MasterPassword::TouchId, &store, &prompt)
+        let (secret, from) = resolve(MasterPassword::TouchId, &store, &*prompt)
             .await
             .unwrap();
         assert_eq!(&*secret, b"typed");
@@ -357,7 +320,7 @@ mod tests {
         // reachable by typing it, so none of these refuse.
         let store = FakeStore::holding(Err("no biometry here"));
         let prompt = FakePrompt::answering(b"typed");
-        let (secret, _from) = resolve(MasterPassword::TouchId, &store, &prompt)
+        let (secret, _from) = resolve(MasterPassword::TouchId, &store, &*prompt)
             .await
             .unwrap();
         assert_eq!(&*secret, b"typed");
@@ -371,7 +334,7 @@ mod tests {
             ..FakeStore::default()
         };
         let prompt = FakePrompt::answering(b"typed");
-        let (secret, from) = resolve(MasterPassword::TouchId, &store, &prompt)
+        let (secret, from) = resolve(MasterPassword::TouchId, &store, &*prompt)
             .await
             .unwrap();
         assert_eq!(&*secret, b"typed");
@@ -383,7 +346,7 @@ mod tests {
     async fn the_prompt_source_never_touches_the_store() {
         let store = FakeStore::holding(Ok(Some(b"should not be read")));
         let prompt = FakePrompt::answering(b"typed");
-        let (secret, _from) = resolve(MasterPassword::Prompt, &store, &prompt)
+        let (secret, _from) = resolve(MasterPassword::Prompt, &store, &*prompt)
             .await
             .unwrap();
         assert_eq!(&*secret, b"typed");
@@ -396,7 +359,7 @@ mod tests {
         let store = FakeStore::holding(Ok(None));
         let prompt = FakePrompt::refusing();
         assert!(
-            resolve(MasterPassword::TouchId, &store, &prompt)
+            resolve(MasterPassword::TouchId, &store, &*prompt)
                 .await
                 .is_err()
         );
@@ -407,7 +370,7 @@ mod tests {
     async fn an_empty_answer_is_an_error_not_a_password() {
         let store = FakeStore::default();
         let prompt = FakePrompt::answering(b"");
-        let err = resolve(MasterPassword::TouchId, &store, &prompt)
+        let err = resolve(MasterPassword::TouchId, &store, &*prompt)
             .await
             .unwrap_err();
         assert!(
@@ -424,7 +387,7 @@ mod tests {
         static HUGE: &[u8] = &[b'x'; crate::passphrase::MAX_PASSPHRASE_BYTES + 1];
         let store = FakeStore::holding(Ok(Some(HUGE)));
         let prompt = FakePrompt::answering(b"typed");
-        let (secret, _from) = resolve(MasterPassword::TouchId, &store, &prompt)
+        let (secret, _from) = resolve(MasterPassword::TouchId, &store, &*prompt)
             .await
             .unwrap();
         assert_eq!(&*secret, b"typed", "it asks instead");
@@ -444,7 +407,7 @@ mod tests {
         assert!(NoStore.set(b"secret").await.is_err());
         NoStore.forget().await; // nothing kept, so nothing to do
         let prompt = FakePrompt::answering(b"typed");
-        let (secret, _from) = resolve(MasterPassword::TouchId, &NoStore, &prompt)
+        let (secret, _from) = resolve(MasterPassword::TouchId, &NoStore, &*prompt)
             .await
             .unwrap();
         assert_eq!(&*secret, b"typed");
