@@ -27,9 +27,13 @@
 # Where it reaches: the scalar arithmetic of an ECDSA signature over a P-256
 # or P-384 key. ed25519 and RSA keys do not go through it.
 #
-# Mitigation: signing is gated on a human confirmation by default,
-# bounding samples to roughly one per dialog, and no key is cached, so the
-# private scalar exists only for the one operation.
+# Mitigation: no key is cached, so the private scalar exists only for the one
+# operation, and every signature is a fresh `lpass` round trip — a subprocess
+# whose own timing is far coarser than what the advisory describes. By
+# default signing is also gated on a human confirmation, bounding samples to
+# roughly one per dialog; that bound is gone for a key with confirmation off
+# and for a request answered from a remembered approval, which is a reason to
+# keep both away from a P-256 or P-384 key until this lifts.
 #
 # Every other advisory, present or future, remains a hard failure.
 ignore = ["RUSTSEC-2023-0071", "RUSTSEC-2026-0387"]

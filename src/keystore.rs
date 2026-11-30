@@ -431,6 +431,17 @@ impl KeyStore {
         let (entries, complete) =
             match gather(inspect_keys(client, keys, config, Access::Scanning).await) {
                 Ok(gathered) => gathered,
+                // A shut vault is routine here and opens again by itself. Two
+                // items with one key do not come apart by themselves: every
+                // scan fails the same way until someone acts, and meanwhile
+                // the served set is as old as the last scan that worked.
+                Err(e @ Error::ConfigInvalid(_)) => {
+                    tracing::warn!(
+                        "the identities cannot be refreshed, and stay as they were last read \
+                         until this is put right: {e}"
+                    );
+                    return None;
+                }
                 Err(e) => {
                     tracing::debug!(
                         "keeping the served set as it is, this scan cannot replace it: {e}"
