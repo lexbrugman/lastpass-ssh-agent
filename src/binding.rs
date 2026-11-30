@@ -6,7 +6,7 @@ use ssh_agent_lib::proto::Response;
 
 use crate::confirm::SessionBinding;
 use crate::knownhosts::HostNames;
-use crate::signing;
+use crate::wire;
 
 /// What a connection's first binding said of the connection, when that
 /// binding was refused.
@@ -81,7 +81,7 @@ impl Bindings {
     /// unverifiable binding is refused rather than displayed, and what the
     /// connection may do after that is `RefusedBinding`'s to say.
     ///
-    /// Decoded by `signing::session_bind` rather than the library's type,
+    /// Decoded by `wire::session_bind` rather than the library's type,
     /// which reads the host key as a plain key: a host with a certificate
     /// sends the certificate, and a binding refused for that would cost
     /// every such host its connection.
@@ -92,7 +92,7 @@ impl Bindings {
             );
             return Response::Failure;
         }
-        let Some(bind) = signing::session_bind(details) else {
+        let Some(bind) = wire::session_bind(details) else {
             tracing::warn!("refusing a malformed session binding");
             return self.refuse(true);
         };
@@ -109,7 +109,7 @@ impl Bindings {
             );
             return self.refuse(bind.is_forwarding);
         }
-        let host_key = match signing::bound_host_key(&bind) {
+        let host_key = match wire::bound_host_key(&bind) {
             Ok(host_key) => host_key,
             Err(e) => {
                 tracing::warn!("refusing a session binding: {e}");
@@ -137,7 +137,7 @@ impl Bindings {
     /// signature to that host.
     fn append(
         &mut self,
-        bind: &signing::SessionBindRequest<'_>,
+        bind: &wire::SessionBindRequest<'_>,
         host_key: &ssh_key::public::KeyData,
     ) -> Response {
         if self.chain.last().is_some_and(|last| !last.is_forwarding) {

@@ -51,6 +51,7 @@ mod testutil;
 mod text;
 mod unlock;
 mod vaultlock;
+mod wire;
 
 use clap::Parser;
 use tracing_subscriber::layer::SubscriberExt;

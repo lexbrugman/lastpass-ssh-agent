@@ -36,7 +36,7 @@ pub struct ConfirmContext {
     pub remembered: bool,
     /// The request reached the agent over a forward and does not name its
     /// server, so the last binding is the forwarded side's word and nothing
-    /// in what gets signed holds it to that host. See `signing::Userauth`.
+    /// in what gets signed holds it to that host. See `wire::Userauth`.
     pub unverified_destination: bool,
     /// The client did say where it was signing in, with a host key that could
     /// not be checked here, so the connection is unbound and what is signed

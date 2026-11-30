@@ -15,6 +15,7 @@ use crate::keystore::{KeyEntry, Served};
 use crate::lpass::{Access, LpassClient};
 use crate::passphrase::Unlocker;
 use crate::signing;
+use crate::wire;
 
 /// The agent proper. Holds no private-key material — only the public-key ->
 /// LastPass-item map and the means to fetch/confirm/sign.
@@ -426,7 +427,7 @@ impl LpassAgent {
             return Ok(Login::default());
         };
         let public_key = entry.public.to_bytes().unwrap_or_else(unencodable);
-        match signing::userauth_request(data, &public_key, &bound.host_key) {
+        match wire::userauth_request(data, &public_key, &bound.host_key) {
             Some(userauth) if userauth.session_id == bound.session_id => {
                 if userauth.user.len() > MAX_NAME_BYTES {
                     tracing::warn!(item = %entry.item_id, key = %entry.name,
@@ -464,7 +465,7 @@ impl LpassAgent {
     fn namespace_for(&self, entry: &KeyEntry, data: &[u8]) -> Result<Option<Vec<u8>>, AgentError> {
         if entry.confirm
             && self.bindings.chain().is_empty()
-            && let Some(signed_under) = signing::sshsig_namespace(data)
+            && let Some(signed_under) = wire::sshsig_namespace(data)
         {
             if signed_under.len() > MAX_NAME_BYTES {
                 tracing::warn!(item = %entry.item_id, key = %entry.name,
