@@ -6,7 +6,7 @@ use ssh_agent_lib::proto::signature as sigflag;
 use ssh_agent_lib::ssh_encoding::{Decode as _, Reader as _};
 use ssh_key::private::KeypairData;
 use ssh_key::public::KeyData;
-use ssh_key::{Algorithm, Certificate, EcdsaCurve, PrivateKey, PublicKey, Signature};
+use ssh_key::{Algorithm, EcdsaCurve, PrivateKey, PublicKey, Signature};
 
 #[derive(Debug, thiserror::Error)]
 pub enum SignError {
@@ -192,21 +192,19 @@ pub fn session_bind(data: &[u8]) -> Option<SessionBindRequest<'_>> {
 /// agent: what a binding proves is that the far end holds the key it named,
 /// and the key inside the certificate is what signed the session id. It is
 /// also what `known_hosts` could record and what the prompt fingerprints.
+///
+/// So the key is all that is read of a certificate. Parsing the whole of it
+/// would refuse a host over fields nothing here uses, and ssh-key's parser
+/// does: it rejects the validity `ssh-keygen` writes for a certificate that
+/// never expires. A refused binding costs the connection its host and its
+/// forwarding warning, which is too much to hang on an expiry date.
 pub fn bound_host_key(bind: &SessionBindRequest<'_>) -> Result<KeyData, BindError> {
     use signature::Verifier as _;
 
-    // The algorithm id is the first string in either encoding, and it is the
-    // id — not whether the rest happens to parse as one or the other — that
-    // says which the host sent.
-    let is_certificate = Wire(bind.host_key)
-        .string()
-        .is_some_and(|id| id.ends_with(b"-cert-v01@openssh.com"));
-    let host_key = if is_certificate {
-        Certificate::from_bytes(bind.host_key).map(|cert| cert.public_key().clone())
-    } else {
-        PublicKey::from_bytes(bind.host_key).map(|key| key.key_data().clone())
-    }
-    .map_err(BindError::HostKey)?;
+    let host_key = host_public_key(bind.host_key)
+        .map_err(BindError::HostKey)?
+        .key_data()
+        .clone();
 
     let mut reader = bind.signature;
     let signature = Signature::decode(&mut reader).map_err(BindError::Signature)?;
@@ -216,6 +214,51 @@ pub fn bound_host_key(bind: &SessionBindRequest<'_>) -> Result<KeyData, BindErro
         .verify(bind.session_id, &signature)
         .map_err(BindError::Unverified)?;
     Ok(host_key)
+}
+
+/// The public key a host key blob holds: the blob itself, or the key the
+/// certificate it is certifies.
+///
+/// A certificate opens with its algorithm, a nonce, and then the key's own
+/// fields exactly as a plain key carries them — every one a length-prefixed
+/// string, so all that differs by algorithm is how many there are. The key is
+/// put back together as a plain one and nothing past it is read.
+fn host_public_key(blob: &[u8]) -> Result<PublicKey, ssh_key::Error> {
+    // The algorithm id is the first string in either encoding, and it is the
+    // id — not whether the rest happens to parse as one or the other — that
+    // says which the host sent.
+    let mut fields = Wire(blob);
+    let certificate = fields
+        .string()
+        .filter(|id| id.ends_with(b"-cert-v01@openssh.com"));
+    let Some(id) = certificate else {
+        return PublicKey::from_bytes(blob);
+    };
+    // ssh-key's own table of which key a certificate type certifies: the
+    // plain name is not always the certificate's with its suffix off.
+    let algorithm = std::str::from_utf8(id)
+        .ok()
+        .and_then(|id| Algorithm::new_certificate(id).ok())
+        .ok_or(ssh_key::Error::AlgorithmUnknown)?;
+    let key_fields = match algorithm {
+        Algorithm::Ed25519 => 1,
+        Algorithm::Rsa { .. } | Algorithm::Ecdsa { .. } | Algorithm::SkEd25519 => 2,
+        Algorithm::SkEcdsaSha2NistP256 => 3,
+        _ => return Err(ssh_key::Error::AlgorithmUnknown),
+    };
+    let mut field = || fields.string().ok_or(ssh_key::Error::FormatEncoding);
+    field()?; // the nonce
+    let mut key = Vec::new();
+    let mut put = |part: &[u8]| {
+        // cut from a length-prefixed string, so no longer than a u32 counts
+        key.extend_from_slice(&u32::try_from(part.len()).unwrap_or(u32::MAX).to_be_bytes());
+        key.extend_from_slice(part);
+    };
+    put(algorithm.as_str().as_bytes());
+    for _ in 0..key_fields {
+        put(field()?);
+    }
+    PublicKey::from_bytes(&key)
 }
 
 /// Bytes after a signature mean the blob is not one signature, however well
@@ -619,5 +662,121 @@ mod tests {
             .key_data()
             .verify(b"data", &sig)
             .unwrap();
+    }
+
+    /// A host certificate over `host_key`, as a server with `HostCertificate`
+    /// presents it.
+    fn host_certificate(host_key: &KeyData) -> Vec<u8> {
+        let ca = PrivateKey::from_openssh(ED25519).unwrap();
+        let mut builder =
+            ssh_key::certificate::Builder::new([0u8; 16], host_key.clone(), 0, u64::from(u32::MAX))
+                .unwrap();
+        builder
+            .cert_type(ssh_key::certificate::CertType::Host)
+            .unwrap()
+            .all_principals_valid()
+            .unwrap();
+        builder.sign(&ca).unwrap().to_bytes().unwrap()
+    }
+
+    /// What a binding of `host_key` to the session `signature` is over proves.
+    fn bound(host_key: &[u8], signature: &Signature) -> Result<KeyData, BindError> {
+        let signature = Vec::<u8>::try_from(signature.clone()).unwrap();
+        bound_host_key(&SessionBindRequest {
+            host_key,
+            session_id: b"session",
+            signature: &signature,
+            is_forwarding: false,
+        })
+    }
+
+    /// The fingerprint `ssh-keygen -lf` prints for the key a certificate
+    /// over `private` binds as, once that key has signed the session.
+    fn bound_through_a_certificate(private: &str) -> String {
+        let host = PrivateKey::from_openssh(private).unwrap();
+        let signature = sign_with_key(&host, b"session", sigflag::RSA_SHA2_512).unwrap();
+        bound(&host_certificate(host.public_key().key_data()), &signature)
+            .unwrap()
+            .fingerprint(ssh_key::HashAlg::Sha256)
+            .to_string()
+    }
+
+    #[test]
+    fn an_ed25519_certificate_binds_as_the_key_inside_it() {
+        assert_eq!(
+            bound_through_a_certificate(ED25519),
+            "SHA256:0WfFJFesqXKxE3C4SGTzZ/+mb3AzYvhjoxgKemT4FQw"
+        );
+    }
+
+    #[test]
+    fn an_rsa_certificate_binds_as_the_key_inside_it() {
+        assert_eq!(
+            bound_through_a_certificate(RSA),
+            "SHA256:fiAu20K0bnruBsUUnoo1gqQ/J0FtMf+obtUUyZbCxcM"
+        );
+    }
+
+    #[test]
+    fn an_ecdsa_certificate_binds_as_the_key_inside_it() {
+        assert_eq!(
+            bound_through_a_certificate(ECDSA),
+            "SHA256:9iIC/vxUqwaOV0iLTOZHMghGwURc7yLbiHyqKAWqwF4"
+        );
+    }
+
+    /// The fingerprint of the key read out of a certificate over `public`. No
+    /// signature: a security key signs only when touched, and its layout is
+    /// what is under test.
+    fn read_out_of_a_certificate(public: &str) -> String {
+        let key = ssh_key::PublicKey::from_openssh(public.trim()).unwrap();
+        host_public_key(&host_certificate(key.key_data()))
+            .unwrap()
+            .fingerprint(ssh_key::HashAlg::Sha256)
+            .to_string()
+    }
+
+    #[test]
+    fn a_security_key_ed25519_certificate_yields_the_key_inside_it() {
+        assert_eq!(
+            read_out_of_a_certificate(SK_ED25519_PUB),
+            "SHA256:HNNzY4CDKR/084fVm4B3q3r4eignIRm+zynzUR7Jy6Q"
+        );
+    }
+
+    #[test]
+    fn a_security_key_ecdsa_certificate_yields_the_key_inside_it() {
+        assert_eq!(
+            read_out_of_a_certificate(SK_ECDSA_PUB),
+            "SHA256:y8pM+HVoc4uqtvsz+vt5TWgArw46k0D904nb778poZg"
+        );
+    }
+
+    #[test]
+    fn a_certificate_no_key_can_be_read_out_of_is_refused() {
+        let string = |value: &[u8]| {
+            let mut out = u32::try_from(value.len()).unwrap().to_be_bytes().to_vec();
+            out.extend_from_slice(value);
+            out
+        };
+        let host = PrivateKey::from_openssh(ED25519).unwrap();
+        let signature = sign_with_key(&host, b"session", 0).unwrap();
+
+        // a kind of key no host presents
+        let unknown = [string(b"ssh-dss-cert-v01@openssh.com"), string(b"nonce")].concat();
+        assert_matches!(
+            bound(&unknown, &signature),
+            Err(BindError::HostKey(ssh_key::Error::AlgorithmUnknown))
+        );
+        // one that ends where its key should start
+        let cut_short = [
+            string(b"ssh-ed25519-cert-v01@openssh.com"),
+            string(b"nonce"),
+        ]
+        .concat();
+        assert_matches!(
+            bound(&cut_short, &signature),
+            Err(BindError::HostKey(ssh_key::Error::FormatEncoding))
+        );
     }
 }

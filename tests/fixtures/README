@@ -1,2 +1,8 @@
 Throwaway SSH keypairs generated solely for this repo's unit tests.
 They protect nothing and must never be authorized anywhere.
+
+ed25519_host_cert.pub is a host certificate over ed25519.pub, issued by a CA
+key that was discarded: `ssh-keygen -s ca -h -I fixture-host ed25519.pub`.
+
+sk_ecdsa.pub was put together by hand from ecdsa.pub's point and the
+application "ssh:", since generating one needs a security key to touch.

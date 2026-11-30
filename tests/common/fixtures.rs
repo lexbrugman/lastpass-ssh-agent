@@ -6,6 +6,9 @@
 
 pub const ED25519: &str = include_str!("../fixtures/ed25519");
 pub const ED25519_PUB: &str = include_str!("../fixtures/ed25519.pub");
+/// A host certificate over `ED25519` as `ssh-keygen -s ca -h` issues one when
+/// given no `-V`: valid forever, which it writes as the largest 64-bit number.
+pub const ED25519_HOST_CERT: &str = include_str!("../fixtures/ed25519_host_cert.pub");
 pub const ED25519_PW: &str = include_str!("../fixtures/ed25519_pw");
 pub const ED25519_PW_PUB: &str = include_str!("../fixtures/ed25519_pw.pub");
 /// Encrypted with the same passphrase as `ED25519_PW`, under 1025 KDF rounds.
@@ -16,3 +19,5 @@ pub const RSA_PUB: &str = include_str!("../fixtures/rsa.pub");
 pub const ECDSA: &str = include_str!("../fixtures/ecdsa");
 pub const ECDSA_PUB: &str = include_str!("../fixtures/ecdsa.pub");
 pub const SK_ED25519_PUB: &str = include_str!("../fixtures/sk_ed25519.pub");
+/// Put together by hand from `ECDSA_PUB`'s point: no device ever held it.
+pub const SK_ECDSA_PUB: &str = include_str!("../fixtures/sk_ecdsa.pub");

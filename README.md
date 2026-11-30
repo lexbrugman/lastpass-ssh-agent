@@ -37,11 +37,21 @@ What this agent **guarantees**:
   account being logged in to as well, taken from what is being signed, so a
   request for `root` does not read like one for `deploy`. A host whose
   key is a certificate is bound like any other and shown by the fingerprint
-  of the key inside it. When the request
+  of the key inside it; nothing else of the certificate is read, so one that
+  never expires binds as well as one that does. When the request
   arrived over a connection you forwarded with `ssh -A` it says so and warns
   that it may have originated there rather than on your machine; without that,
   a relayed request looks identical to one you made yourself. Bindings whose
-  signature does not verify are refused and never displayed, and on a bound
+  signature does not verify are refused and never displayed. A refusal is not
+  the end of it: `ssh` carries on regardless, so a host you forward to could
+  otherwise present a key the agent refuses and have its requests read as
+  local ones. So the first binding a connection sends decides: when it is
+  refused and was for a forwarded connection, nothing is signed over that
+  connection at all. (One refused after another was accepted changes nothing:
+  the connection stays bound where it was.) When it was for your own login — a
+  host with an RSA key under 2048 or over 4096 bits, say, which the agent
+  cannot check — the request is signed as one that names no host, its approval
+  is not remembered, and nothing binds afterwards. On a bound
   connection only a user-authentication request for the session bound last is
   signed — a binding is a host's signature over a session id and nothing else,
   replayable by anyone who has connected to that host, so what is signed has
@@ -52,8 +62,9 @@ What this agent **guarantees**:
   For any other the prompt says **unverified destination**: the forwarded
   side supplied that host, the session being signed for may be with a
   different server, and such an approval is not remembered unless you ask
-  for that. With a local `ssh` older than 8.9 none of this applies: it sends
-  no binding, so a forwarded request cannot be told from a local one.
+  for that. With a client that forwards without binding none of this applies
+  — a local `ssh` older than 8.9, or anything else relaying the socket: no
+  binding arrives, so a forwarded request cannot be told from a local one.
 - **Read-only agent.** `ssh-add` (add/remove/lock/unlock) is refused. The
   agent serves every usable SSH Key item the account can see, shared folders
   included — what you can use in the vault, you can use here, for the key
