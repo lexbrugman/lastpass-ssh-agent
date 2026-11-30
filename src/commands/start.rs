@@ -51,38 +51,8 @@ pub async fn run(config_path: &Path) -> Result<()> {
         super::client_from(&config)?.feeding(lpass::MasterPasswordSource::Unlock(unlock.clone())),
     );
 
-    // From what the last start wrote down, so binding costs no vault call;
-    // otherwise from the vault, and written down for next time. A key added to
-    // the vault since is picked up by the refresh a signature triggers, or by
-    // `list`.
-    //
-    // A locked vault is asked for the master password by the first call that
-    // needs it, which is the scan's — so a start the file spares never asks,
-    // and one that cannot ask says what to do instead of failing bare.
     let remembered_at = identities::path_for(&socket_path);
-    // Only a scan is written down: what the file supplied is already in it.
-    let (store, scanned) = if let Some(store) = remembered_store(&remembered_at, &config)? {
-        (store, false)
-    } else {
-        let keys = keystore::effective_keys(&vault, &config, Access::Asking)
-            .await
-            .map_err(first_start_needs_the_vault)?;
-        let store = keystore::KeyStore::load(vault.as_ref(), &keys, &config)
-            .await
-            .map_err(first_start_needs_the_vault)?;
-        (store, true)
-    };
-    let store = keystore::Served::new(store);
-    for entry in store.current().entries() {
-        tracing::info!(
-            key = %entry.name,
-            fingerprint = %entry.fingerprint(),
-            item = %entry.item_id,
-            confirm = entry.confirm,
-            passphrase_fallback = ?entry.passphrase_fallback,
-            "serving key"
-        );
-    }
+    let (store, scanned) = served_keys(&vault, &config, &remembered_at).await?;
 
     let confirmer = confirm::from_config(&config)?;
     let unlocker = Arc::new(passphrase::Unlocker::new(
@@ -119,18 +89,7 @@ pub async fn run(config_path: &Path) -> Result<()> {
         "listening"
     );
 
-    // Both run beside the agent rather than inside a request: the screen locks,
-    // and the idle time passes, when nobody is asking for a signature. The
-    // watch is spawned unconditionally, because whether to watch at all is
-    // `watch`'s decision.
-    tokio::task::spawn(vaultlock::watch(
-        config.lock_on_screen_lock,
-        Arc::new(platform::SessionScreen),
-        unlock.clone(),
-        vaultlock::POLL_INTERVAL,
-    ));
-    let lock_epoch = unlock.lock_epoch();
-    tokio::task::spawn(unlock::expire_when_idle(unlock, vaultlock::POLL_INTERVAL));
+    let lock_epoch = watch_for_locks(&config, unlock);
 
     let template = agent::LpassAgent::new(
         store,
@@ -159,6 +118,66 @@ pub async fn run(config_path: &Path) -> Result<()> {
     }
     drop(guard); // unlink the socket
     Ok(())
+}
+
+/// The keys to serve, and whether they came from a scan of the vault.
+///
+/// From what the last start wrote down, so binding costs no vault call;
+/// otherwise from the vault, and written down for next time. A key added to
+/// the vault since is picked up by the refresh a signature triggers, or by
+/// `list`.
+///
+/// A locked vault is asked for the master password by the first call that
+/// needs it, which is the scan's — so a start the file spares never asks,
+/// and one that cannot ask says what to do instead of failing bare.
+async fn served_keys(
+    vault: &Arc<dyn LpassClient>,
+    config: &Config,
+    remembered_at: &Path,
+) -> Result<(keystore::Served, bool)> {
+    // Only a scan is written down: what the file supplied is already in it.
+    let (store, scanned) = if let Some(store) = remembered_store(remembered_at, config)? {
+        (store, false)
+    } else {
+        let keys = keystore::effective_keys(vault, config, Access::Asking)
+            .await
+            .map_err(first_start_needs_the_vault)?;
+        let store = keystore::KeyStore::load(vault.as_ref(), &keys, config)
+            .await
+            .map_err(first_start_needs_the_vault)?;
+        (store, true)
+    };
+    let store = keystore::Served::new(store);
+    for entry in store.current().entries() {
+        tracing::info!(
+            key = %entry.name,
+            fingerprint = %entry.fingerprint(),
+            item = %entry.item_id,
+            confirm = entry.confirm,
+            passphrase_fallback = ?entry.passphrase_fallback,
+            "serving key"
+        );
+    }
+    Ok((store, scanned))
+}
+
+/// Start what forgets the master password, and hand back the count of locks
+/// that remembered approvals end with.
+///
+/// Both run beside the agent rather than inside a request: the screen locks,
+/// and the idle time passes, when nobody is asking for a signature. The
+/// watch is spawned unconditionally, because whether to watch at all is
+/// `watch`'s decision.
+fn watch_for_locks(config: &Config, unlock: Arc<unlock::Unlock>) -> Arc<approvals::LockEpoch> {
+    tokio::task::spawn(vaultlock::watch(
+        config.lock_on_screen_lock,
+        Arc::new(platform::SessionScreen),
+        unlock.clone(),
+        vaultlock::POLL_INTERVAL,
+    ));
+    let lock_epoch = unlock.lock_epoch();
+    tokio::task::spawn(unlock::expire_when_idle(unlock, vaultlock::POLL_INTERVAL));
+    lock_epoch
 }
 
 /// A start with nothing written down has to read the vault, and one that
