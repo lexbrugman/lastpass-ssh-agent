@@ -115,10 +115,9 @@ impl Unlock {
         }
         // Having to ask means the vault is locked, whoever locked it: a vault a
         // shell had open holds nothing here and expires unseen, so this is the
-        // one place that lock is learned of. Counted rather than treated as a
-        // lock here, because the request asking is the one to decide what its
-        // own approval is worth.
-        self.epoch.unlocked();
+        // one place that lock is learned of. Before the prompt, not after: the
+        // calls waiting on this lock are handed what it produces.
+        self.epoch.asked();
         let (secret, from) =
             master::resolve(self.source, self.store.as_ref(), self.prompt.as_ref())
                 .await
@@ -471,17 +470,18 @@ mod tests {
         assert_eq!(epoch.unlocks(), 1, "having to ask is counted");
         unlock.password(true).await.unwrap();
         assert_eq!(epoch.unlocks(), 1, "served from what is held: no ask");
-        assert_eq!(epoch.current(), 1, "and an ask is not itself a lock");
+        assert_eq!(epoch.current(), 2, "and the ask was itself a lock");
         unlock.forget("held").await;
-        assert_eq!(epoch.current(), 2);
-        unlock.password(true).await.unwrap();
-        unlock.rejected().await;
         assert_eq!(epoch.current(), 3);
         unlock.password(true).await.unwrap();
+        assert_eq!(epoch.current(), 4);
+        unlock.rejected().await;
+        assert_eq!(epoch.current(), 5);
+        unlock.password(true).await.unwrap();
         unlock.expire_if_idle().await;
-        assert_eq!(epoch.current(), 4);
+        assert_eq!(epoch.current(), 7);
         unlock.rejected().await; // nothing held: not a lock
-        assert_eq!(epoch.current(), 4);
+        assert_eq!(epoch.current(), 7);
         assert_eq!(epoch.unlocks(), 3);
     }
 

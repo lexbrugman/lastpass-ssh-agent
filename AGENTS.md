@@ -182,10 +182,15 @@ Private keys and passphrases follow the same discipline.
 - Secret entry does not. A prompt that fails must report *why* — cancelled,
   unavailable, too long — because treating a failure as an empty answer would
   turn "something broke" into a signature attempt with the wrong passphrase.
-- Only one interaction happens at a time, and the whole of one signing request
-  holds that gate. Two prompts on one terminal would let the answer meant for
-  one be read by the other, and a passphrase typed into a yes/no confirmer
-  would land in memory nothing wipes.
+- Only one interaction happens at a time: a signing request takes that gate at
+  the first prompt it shows and holds it to its end. Two prompts on one
+  terminal would let the answer meant for one be read by the other, and a
+  passphrase typed into a yes/no confirmer would land in memory nothing wipes.
+  A request that shows nothing never takes the gate and runs alongside the
+  others — so nothing may rest on requests arriving one at a time. What a
+  prompt changes for every request, such as an ask for the master password
+  ending remembered approvals, has to take effect when the prompt goes up, not
+  when the request showing it is done.
 - Text from the vault or from a requesting process is untrusted. Pass it
   through `escape_for_display` before it reaches a terminal or a dialog: raw
   control characters can redraw a prompt and a bidi override can reverse which

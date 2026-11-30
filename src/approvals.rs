@@ -13,8 +13,9 @@
 //! records the epoch it was given in, and is only honoured in that epoch — so
 //! nothing has to find and clear them when the lock happens. A lock this
 //! agent never saw — a vault a shell had open, expiring — shows up as having
-//! to ask for the master password, which `LockEpoch` counts separately; the
-//! signing path turns that into a lock at the moment it learns of it.
+//! to ask for the master password, and the ask is a lock like any other, from
+//! the moment it is made. It is counted as well, so the request that asked
+//! can tell and carry its own answer past it.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -39,9 +40,13 @@ impl LockEpoch {
         self.locks.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// The master password had to be asked for.
-    pub fn unlocked(&self) {
+    /// The master password had to be asked for, which is how a lock nobody
+    /// saw is learned of — so it is one, now. Left until the request that
+    /// asked was done, every other request holding an answer from before
+    /// would be fed the password that ask produced and sign on the old one.
+    pub fn asked(&self) {
         self.unlocks.fetch_add(1, Ordering::SeqCst);
+        self.bump();
     }
 
     pub fn unlocks(&self) -> u64 {
@@ -117,27 +122,23 @@ impl Approvals {
         self.epoch.unlocks()
     }
 
-    /// What a request's answer comes to once its vault work is done — the one
-    /// place that decides what an ask means to the approvals.
+    /// What a request's answer comes to once its vault work is done.
     ///
-    /// `asked` says the request had to ask for the master password: the vault
-    /// was locked, by a lock this agent has not otherwise seen — a shell's
-    /// unlock expiring — and what was approved before it is void, whether or
-    /// not the ask was answered. So an answer honoured from memory no longer
-    /// covers the request, and an answer given just now belongs to the epoch
-    /// that begins here. `signed` says a signature was issued: an answer given
+    /// An answer honoured from memory covers the request only if the vault
+    /// has not locked since — and `LockEpoch::asked` makes any ask a lock,
+    /// this request's own or one it merely waited on. `asked` says the ask was
+    /// this request's own: the answer it was given just before belongs to the
+    /// epoch that ask began, or approving and then unlocking would cost a
+    /// second approval. `signed` says a signature was issued: an answer given
     /// is filed only then.
     pub fn settle(&self, answer: Answer, asked: bool, signed: bool) -> Result<(), Voided> {
-        if asked {
-            self.epoch.bump();
-        }
         match answer {
             Answer::NotNeeded => Ok(()),
             Answer::Remembered(epoch) => {
-                if asked || epoch != self.epoch.current() {
-                    Err(Voided)
-                } else {
+                if epoch == self.epoch.current() {
                     Ok(())
+                } else {
+                    Err(Voided)
                 }
             }
             Answer::Given { question, epoch } => {
@@ -213,12 +214,15 @@ mod tests {
         // asking for the master password is counted, for the request that
         // asked to settle with
         assert_eq!(approvals.unlocks(), 0);
-        epoch.unlocked();
+        epoch.asked();
         assert_eq!(approvals.unlocks(), 1);
+        // and is a lock, there and then
+        assert_eq!(approvals.epoch(), 2);
+        assert_eq!(approvals.remembered_in("other"), None);
     }
 
     #[test]
-    fn settling_turns_an_ask_into_a_lock_and_files_an_answer_where_it_belongs() {
+    fn settling_voids_what_a_lock_ended_and_files_an_answer_where_it_belongs() {
         let epoch = Arc::new(LockEpoch::default());
         let approvals = Approvals::new(true, epoch.clone());
         let given = |epoch| Answer::Given {
@@ -239,7 +243,14 @@ mod tests {
             .unwrap();
 
         // an ask is a lock: what was honoured no longer covers the request
+        // that asked, nor one that only waited while another did
+        epoch.asked();
         assert!(approvals.settle(Answer::Remembered(0), true, true).is_err());
+        assert!(
+            approvals
+                .settle(Answer::Remembered(0), false, true)
+                .is_err()
+        );
         assert_eq!(approvals.epoch(), 1);
         assert_eq!(approvals.remembered_in("q"), None);
         // a lock that happened elsewhere voids it too
@@ -253,11 +264,13 @@ mod tests {
 
         // an answer given while the request's own fetch asked is carried into
         // the epoch that begins with that ask
+        epoch.asked();
         approvals.settle(given(2), true, true).unwrap();
         assert_eq!(approvals.remembered_in("q"), Some(3));
-        // not signed, not filed; asked and not signed, still a lock
+        // not signed, not filed, whether or not it asked
         approvals.settle(given(3), false, false).unwrap();
         assert_eq!(approvals.remembered_in("q"), Some(3));
+        epoch.asked();
         approvals.settle(given(3), true, false).unwrap();
         assert_eq!(approvals.epoch(), 4);
         assert_eq!(approvals.remembered_in("q"), None);

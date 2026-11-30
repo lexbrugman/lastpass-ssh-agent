@@ -1008,9 +1008,9 @@ mod tests {
                     (OnFetch::Ask | OnFetch::AskAndFail, false) => {
                         return Err(crate::lpass::LpassError::Locked);
                     }
-                    (OnFetch::Ask, true) => self.epoch.unlocked(),
+                    (OnFetch::Ask, true) => self.epoch.asked(),
                     (OnFetch::AskAndFail, true) => {
-                        self.epoch.unlocked();
+                        self.epoch.asked();
                         return Err(crate::lpass::LpassError::NoMasterPassword(
                             "dismissed".into(),
                         ));
@@ -1025,6 +1025,103 @@ mod tests {
         ) -> Result<Vec<crate::lpass::ItemSummary>, crate::lpass::LpassError> {
             self.vault.ls(access).await
         }
+    }
+
+    /// A vault whose first fetch is kept waiting, as a call is while another
+    /// request's prompt for the master password is up, and answers once that
+    /// password has been typed.
+    struct FedAfterWaiting {
+        vault: Arc<MockLpass>,
+        fetched: std::sync::atomic::AtomicBool,
+        waiting: tokio::sync::Notify,
+        fed: tokio::sync::Notify,
+    }
+    #[async_trait::async_trait]
+    impl LpassClient for FedAfterWaiting {
+        async fn show_field(
+            &self,
+            item_id: &str,
+            field: &str,
+            access: Access,
+        ) -> Result<Zeroizing<Vec<u8>>, crate::lpass::LpassError> {
+            if !self.fetched.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                self.waiting.notify_one();
+                self.fed.notified().await;
+            }
+            self.vault.show_field(item_id, field, access).await
+        }
+        async fn ls(
+            &self,
+            access: Access,
+        ) -> Result<Vec<crate::lpass::ItemSummary>, crate::lpass::LpassError> {
+            self.vault.ls(access).await
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ask_ends_the_approval_of_a_request_fed_what_it_produced() {
+        init_tracing();
+        let vault = Arc::new(MockLpass::logged_in().with_ed25519("1"));
+        let config: Config = toml::from_str("[[keys]]\nid = \"1\"").unwrap();
+        let store = Served::new(
+            KeyStore::load(&*vault, &config.keys, &config)
+                .await
+                .unwrap(),
+        );
+        let epoch = Arc::new(crate::approvals::LockEpoch::default());
+        let approvals = Arc::new(Approvals::new(true, epoch.clone()));
+        let client = Arc::new(FedAfterWaiting {
+            vault,
+            fetched: std::sync::atomic::AtomicBool::new(false),
+            waiting: tokio::sync::Notify::new(),
+            fed: tokio::sync::Notify::new(),
+        });
+        let confirmer = Arc::new(CountingConfirmer::default());
+        let mut agent = LpassAgent::new(
+            store,
+            client.clone(),
+            confirmer.clone(),
+            Arc::new(Unlocker::new(client.clone(), Arc::new(NoPrompt))),
+            no_host_names(),
+        )
+        .with_approvals(approvals.clone())
+        .with_peer(Some(PeerInfo {
+            pid: Some(std::process::id().cast_signed()),
+            uid: 501,
+        }));
+        // approved while a shell had the vault open, and remembered
+        let served = agent.store.current();
+        let question = crate::confirm::approval_question(&ConfirmContext::new(
+            served.entries().next().unwrap(),
+            agent.peer,
+            Vec::new(),
+        ))
+        .unwrap();
+        approvals.remember_in(question, 0);
+
+        // Answered from memory, and waiting on the vault when some other
+        // request finds it locked and has to ask.
+        let mut connection = agent.with_peer(agent.peer);
+        let waited = tokio::spawn(async move {
+            connection
+                .sign(sign_request(ED25519_PUB, b"waited", 0))
+                .await
+        });
+        client.waiting.notified().await;
+        epoch.asked();
+
+        // The password is typed and this request is handed it. What it was
+        // approved under ended with the ask, so it does not sign.
+        client.fed.notify_one();
+        assert!(waited.await.unwrap().is_err());
+        assert_eq!(*confirmer.0.lock().unwrap(), 0);
+
+        // and the retry is asked
+        agent
+            .sign(sign_request(ED25519_PUB, b"retry", 0))
+            .await
+            .unwrap();
+        assert_eq!(*confirmer.0.lock().unwrap(), 1);
     }
 
     #[tokio::test]
