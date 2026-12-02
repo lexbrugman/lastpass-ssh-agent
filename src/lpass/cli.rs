@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -27,7 +28,8 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 pub enum MasterPasswordSource {
     /// Nowhere. A locked vault fails fast, in `LpassError::Locked`.
     None,
-    /// This candidate, for `store-master-password` to check against the vault.
+    /// This one, so a test can say what a fed call does.
+    #[cfg(test)]
     Fixed(Zeroizing<Vec<u8>>),
     /// What the agent holds, asking for it when it holds nothing and the call
     /// may.
@@ -39,6 +41,7 @@ impl MasterPasswordSource {
     async fn held(&self) -> Option<Zeroizing<Vec<u8>>> {
         match self {
             Self::None => None,
+            #[cfg(test)]
             Self::Fixed(secret) => Some(secret.clone()),
             // Not asking, so it cannot fail.
             Self::Unlock(unlock) => unlock.password(false).await.unwrap_or_default(),
@@ -47,12 +50,13 @@ impl MasterPasswordSource {
 
     /// The password after asking for it, when this source and the call may.
     async fn asked(&self, access: Access) -> Result<Option<Zeroizing<Vec<u8>>>, LpassError> {
-        match (self, access) {
-            (Self::Unlock(unlock), Access::Asking) => unlock
+        if let (Self::Unlock(unlock), Access::Asking) = (self, access) {
+            unlock
                 .password(true)
                 .await
-                .map_err(LpassError::NoMasterPassword),
-            (Self::None | Self::Fixed(_), _) | (_, Access::Signing | Access::Scanning) => Ok(None),
+                .map_err(LpassError::NoMasterPassword)
+        } else {
+            Ok(None)
         }
     }
 
@@ -82,6 +86,14 @@ pub struct LpassCli {
     binary: PathBuf,
     timeout: Duration,
     source: MasterPasswordSource,
+    /// The environment `command` filters. A test supplies its own rather than
+    /// setting variables on this process, which its other tests read from other
+    /// threads at the same time.
+    environment: fn() -> Vec<(OsString, OsString)>,
+}
+
+fn inherited_environment() -> Vec<(OsString, OsString)> {
+    std::env::vars_os().collect()
 }
 
 impl LpassCli {
@@ -90,6 +102,7 @@ impl LpassCli {
             binary,
             timeout: DEFAULT_TIMEOUT,
             source: MasterPasswordSource::None,
+            environment: inherited_environment,
         }
     }
 
@@ -105,7 +118,15 @@ impl LpassCli {
             binary,
             timeout,
             source: MasterPasswordSource::None,
+            environment: inherited_environment,
         }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub const fn inheriting(mut self, environment: fn() -> Vec<(OsString, OsString)>) -> Self {
+        self.environment = environment;
+        self
     }
 
     fn command(&self, args: &[&str], fed: bool) -> tokio::process::Command {
@@ -119,7 +140,7 @@ impl LpassCli {
         // Allowlist, not blocklist: lpass needs HOME/XDG_* to find its
         // session and LPASS_* for user tuning; nothing else from our
         // environment should leak into it.
-        for (key, value) in std::env::vars_os() {
+        for (key, value) in (self.environment)() {
             let name = key.to_string_lossy();
             // Withheld rather than forwarded, unlike every other `LPASS_`: lpass
             // consults it before `LPASS_DISABLE_PINENTRY` can rule a prompt out,
@@ -176,10 +197,10 @@ impl LpassCli {
         let mut out = self
             .exec(args, held.as_ref().map(|held| &held[..]), max_bytes)
             .await?;
-        if out.locked() {
-            if let Some(password) = self.source.asked(access).await? {
-                out = self.exec(args, Some(&password), max_bytes).await?;
-            }
+        if out.locked()
+            && let Some(password) = self.source.asked(access).await?
+        {
+            out = self.exec(args, Some(&password), max_bytes).await?;
         }
         if out.stderr.contains("Incorrect master password") {
             self.source.rejected().await;
@@ -231,24 +252,12 @@ impl LpassCli {
             .await
             .map_err(|_| LpassError::Timeout(self.timeout))??;
 
-        // lpass terminates the value with exactly one newline. Strip that
-        // one (and a preceding CR), never more: a passphrase legitimately
-        // ending in a newline must survive intact, and `--field` gives no
-        // framing that would let us tell the two apart otherwise.
+        // lpass terminates the value with exactly one newline, and `--field`
+        // gives no other framing.
         let mut stdout = stdout;
-        if stdout.last() == Some(&b'\n') {
-            stdout.pop();
-            if stdout.last() == Some(&b'\r') {
-                stdout.pop();
-            }
-        }
-        // Untrusted text like a vault name — lpass quotes item names in some
-        // of its messages — and headed for the log, so escaped the same way.
-        let stderr: String =
-            crate::text::escape_for_display(String::from_utf8_lossy(&stderr).trim())
-                .chars()
-                .take(300)
-                .collect();
+        crate::text::strip_line_ending(&mut stdout);
+        // lpass quotes vault item names in some of its messages.
+        let stderr = crate::text::diagnostics_for_display(&stderr);
         Ok(CmdOutput {
             success: status.success(),
             code: status.code(),
@@ -318,7 +327,6 @@ async fn feed(stdin: &mut tokio::process::ChildStdin, password: &[u8]) {
 /// lpass exited before reading its stdin, which a vault already open makes
 /// ordinary: the outcome is in its exit status, not here. Excluded from
 /// coverage: it takes lpass losing a race a test cannot arrange.
-/// (`unwrap_or_else` dictates the by-value signature.)
 #[expect(
     clippy::needless_pass_by_value,
     reason = "unwrap_or_else requires FnOnce(io::Error)"
@@ -339,12 +347,9 @@ const MAX_FIELD_BYTES: usize = 64 * 1024;
 /// and capping it there would break discovery for big vaults.
 const MAX_LISTING_BYTES: usize = 16 * 1024 * 1024;
 
-/// Read a pipe that may carry key material into zeroizing storage.
-///
-/// For a field-sized read the buffer is allocated once up front, so growth
-/// can never leave a half-copied secret behind in freed memory. A listing is
-/// allowed to grow past that: item names are not secrets, and refusing to
-/// read them would break discovery on any sizeable vault.
+/// Read a pipe that may carry key material into zeroizing storage. A
+/// field-sized read never grows its buffer; only a listing may, for the
+/// reasons `MAX_FIELD_BYTES` and `MAX_LISTING_BYTES` give.
 async fn read_output(
     pipe: &mut tokio::process::ChildStdout,
     max_bytes: usize,
@@ -442,11 +447,19 @@ impl LpassClient for LpassCli {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+    use std::assert_matches;
     use std::path::Path;
 
     /// Write a fake `lpass` shell script whose behavior is baked in.
     fn fake_lpass(dir: &Path, body: &str) -> PathBuf {
         crate::testutil::write_script(dir, "lpass", body)
+    }
+
+    /// An environment for `LpassCli::inheriting`.
+    fn environment(vars: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
+        vars.iter()
+            .map(|&(key, value)| (key.into(), value.into()))
+            .collect()
     }
 
     /// What real lpass says when it has no key and nothing answers its prompt.
@@ -562,7 +575,7 @@ done"#,
             .show_field("42", "x", Access::Asking)
             .await
             .unwrap_err();
-        assert!(matches!(err, LpassError::FieldTooLarge(_)), "{err:?}");
+        assert_matches!(err, LpassError::FieldTooLarge(_), "{err:?}");
     }
 
     #[tokio::test]
@@ -586,14 +599,14 @@ done"#,
             .show_field("42", "Private Key", Access::Asking)
             .await
             .unwrap_err();
-        assert!(matches!(err, LpassError::Locked), "{err:?}");
-        assert!(matches!(
+        assert_matches!(err, LpassError::Locked, "{err:?}");
+        assert_matches!(
             LpassCli::new(locked_vault(dir.path()))
                 .ls(Access::Asking)
                 .await
                 .unwrap_err(),
             LpassError::Locked
-        ));
+        );
     }
 
     #[tokio::test]
@@ -716,7 +729,7 @@ done"#,
             .show_field("42", "x", Access::Asking)
             .await
             .unwrap_err();
-        assert!(matches!(err, LpassError::NoMasterPassword(_)), "{err:?}");
+        assert_matches!(err, LpassError::NoMasterPassword(_), "{err:?}");
     }
 
     #[tokio::test]
@@ -737,7 +750,7 @@ done"#,
             .show_field("42", "x", Access::Asking)
             .await
             .unwrap_err();
-        assert!(matches!(err, LpassError::WrongMasterPassword), "{err:?}");
+        assert_matches!(err, LpassError::WrongMasterPassword, "{err:?}");
         assert_eq!(times_asked(&asks), 1);
         assert!(
             !unlock.is_held().await,
@@ -748,10 +761,10 @@ done"#,
         let fixed = LpassCli::new(bin).feeding(MasterPasswordSource::Fixed(Zeroizing::new(
             b"typo".to_vec(),
         )));
-        assert!(matches!(
+        assert_matches!(
             fixed.ls(Access::Asking).await.unwrap_err(),
             LpassError::WrongMasterPassword
-        ));
+        );
     }
 
     #[tokio::test]
@@ -763,13 +776,13 @@ done"#,
         let client = LpassCli::new(bin).feeding(MasterPasswordSource::Fixed(Zeroizing::new(
             b"right".to_vec(),
         )));
-        assert!(matches!(
+        assert_matches!(
             client
                 .show_field("42", "Private Key", Access::Asking)
                 .await
                 .unwrap_err(),
             LpassError::NotLoggedIn
-        ));
+        );
     }
 
     #[tokio::test]
@@ -856,7 +869,7 @@ done"#,
             .show_field("42", "Private Key", Access::Asking)
             .await
             .unwrap_err();
-        assert!(matches!(err, LpassError::Timeout(_)), "{err:?}");
+        assert_matches!(err, LpassError::Timeout(_), "{err:?}");
         assert!(start.elapsed() < Duration::from_secs(5));
     }
 
@@ -883,16 +896,16 @@ done"#,
             "echo 'Error: Could not find specified account(s).' >&2; exit 1",
         );
         let err = LpassCli::new(bin).ls(Access::Asking).await.unwrap_err();
-        assert!(matches!(err, LpassError::CommandFailed { .. }), "{err:?}");
+        assert_matches!(err, LpassError::CommandFailed { .. }, "{err:?}");
 
         // missing binary -> Spawn
-        assert!(matches!(
+        assert_matches!(
             LpassCli::new(PathBuf::from("/nonexistent/lpass"))
                 .ls(Access::Asking)
                 .await
                 .unwrap_err(),
             LpassError::Spawn(_)
-        ));
+        );
     }
 
     #[tokio::test]
@@ -903,15 +916,11 @@ done"#,
             dir.path(),
             r#"printf '%s|%s' "$SUPER_SECRET_TOKEN" "$HOME""#,
         );
-        // Env vars are process-global; the name is unique to this test so
-        // parallel tests cannot collide.
-        std::env::set_var("SUPER_SECRET_TOKEN", "leaked");
-        let client = LpassCli::new(bin);
+        let client = LpassCli::new(bin).inheriting(|| {
+            environment(&[("SUPER_SECRET_TOKEN", "leaked"), ("HOME", "/home/someone")])
+        });
         let value = client.show_field("42", "x", Access::Asking).await.unwrap();
-        let text = String::from_utf8_lossy(&value);
-        let (secret, home) = text.split_once('|').unwrap();
-        assert_eq!(secret, "", "parent env must not leak into lpass");
-        assert!(!home.is_empty(), "HOME must be passed through");
+        assert_eq!(&*value, b"|/home/someone");
     }
 
     #[tokio::test]
@@ -919,32 +928,29 @@ done"#,
         let dir = tempfile::tempdir().unwrap();
         let bin = fake_lpass(
             dir.path(),
-            r#"printf '%s|%s|%s' "$LPASS_COVERAGE_PROBE" "$XDG_COVERAGE_PROBE" "$TMPDIR""#,
+            r#"printf '%s|%s|%s' "$LPASS_PROBE" "$XDG_PROBE" "$TMPDIR""#,
         );
-        // unique names: env is process-global across parallel tests
-        std::env::set_var("LPASS_COVERAGE_PROBE", "lp-ok");
-        std::env::set_var("XDG_COVERAGE_PROBE", "xdg-ok");
         let value = LpassCli::new(bin)
+            .inheriting(|| {
+                environment(&[
+                    ("LPASS_PROBE", "lp-ok"),
+                    ("XDG_PROBE", "xdg-ok"),
+                    ("TMPDIR", "/tmp/somewhere"),
+                ])
+            })
             .show_field("42", "x", Access::Asking)
             .await
             .unwrap();
-        let text = String::from_utf8_lossy(&value).to_string();
-        let mut parts = text.split('|');
-        assert_eq!(parts.next(), Some("lp-ok"));
-        assert_eq!(parts.next(), Some("xdg-ok"));
-        // TMPDIR is set on macOS test hosts; empty is fine elsewhere
+        assert_eq!(&*value, b"lp-ok|xdg-ok|/tmp/somewhere");
     }
 
     #[tokio::test]
     async fn an_inherited_password_helper_is_withheld() {
-        // Exported into this process first: with nothing set, the assertion
-        // holds on any machine and proves nothing. Safe to leave behind only
-        // because of the rule under test — no lpass call sees this variable.
-        std::env::set_var("LPASS_ASKPASS", "/nonexistent/inherited-askpass");
         let dir = tempfile::tempdir().unwrap();
         let bin = fake_lpass(dir.path(), r#"printf '[%s]' "$LPASS_ASKPASS""#);
         assert_eq!(
             &*LpassCli::new(bin)
+                .inheriting(|| environment(&[("LPASS_ASKPASS", "/nonexistent/inherited-askpass")]))
                 .show_field("42", "x", Access::Asking)
                 .await
                 .unwrap(),
@@ -960,17 +966,18 @@ done"#,
             r#"printf '[%s]|%s' "$LPASS_AGENT_DISABLE" "$LPASS_DISABLE_PINENTRY""#,
         );
         // unfed: free to read an agent a shell left running, and with no key
-        // of its own to keep — whatever the environment inherited says. Safe
-        // to leave set: this is the rule under test.
-        std::env::set_var("LPASS_AGENT_DISABLE", "1");
+        // of its own to keep — whatever the environment inherited says.
+        let inherited = || environment(&[("LPASS_AGENT_DISABLE", "1")]);
         let value = LpassCli::new(bin.clone())
+            .inheriting(inherited)
             .show_field("42", "x", Access::Asking)
             .await
             .unwrap();
         assert_eq!(&*value, b"[]|1");
         // fed: the key it derives must not outlive the call
-        let fed =
-            LpassCli::new(bin).feeding(MasterPasswordSource::Fixed(Zeroizing::new(b"pw".to_vec())));
+        let fed = LpassCli::new(bin)
+            .inheriting(inherited)
+            .feeding(MasterPasswordSource::Fixed(Zeroizing::new(b"pw".to_vec())));
         assert_eq!(
             &*fed.show_field("42", "x", Access::Asking).await.unwrap(),
             b"[1]|1"

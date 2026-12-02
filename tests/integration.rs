@@ -12,7 +12,7 @@ use ssh_agent_lib::agent::service_binding::Binding;
 use ssh_agent_lib::client::connect;
 use ssh_agent_lib::proto::extension::SessionBind;
 use ssh_agent_lib::proto::{
-    signature as sigflag, AddIdentity, Extension, PrivateCredential, SignRequest,
+    AddIdentity, Extension, PrivateCredential, SignRequest, signature as sigflag,
 };
 use ssh_key::{PrivateKey, PublicKey};
 
@@ -94,7 +94,7 @@ fn start_agent_with_keys(keys_toml: &str) -> AgentUnderTest {
     let script = write_fake_lpass(dir.path());
     let socket = dir.path().join("agent.sock");
     let config_path = dir.path().join("config.toml");
-    std::fs::write(
+    fixtures::write_config(
         &config_path,
         format!(
             r#"
@@ -105,8 +105,7 @@ lpass_path = "{}"
             socket.display(),
             script.display()
         ),
-    )
-    .unwrap();
+    );
 
     let child = Command::new(env!("CARGO_BIN_EXE_lastpass-ssh-agent"))
         .args(["--config", config_path.to_str().unwrap(), "start"])
@@ -169,36 +168,42 @@ async fn full_agent_protocol_roundtrip() {
     rsa.key_data().verify(b"integration payload", &sig).unwrap();
 
     // rsa without SHA-2 flags (SHA-1) is refused
-    assert!(client
-        .sign(SignRequest {
-            credential: rsa.key_data().clone().into(),
-            data: b"x".to_vec(),
-            flags: 0,
-        })
-        .await
-        .is_err());
+    assert!(
+        client
+            .sign(SignRequest {
+                credential: rsa.key_data().clone().into(),
+                data: b"x".to_vec(),
+                flags: 0,
+            })
+            .await
+            .is_err()
+    );
 
     // a key the agent does not hold is refused
     let (foreign, _) = new_throwaway_key();
-    assert!(client
-        .sign(SignRequest {
-            credential: foreign.public_key().key_data().clone().into(),
-            data: b"x".to_vec(),
-            flags: 0,
-        })
-        .await
-        .is_err());
+    assert!(
+        client
+            .sign(SignRequest {
+                credential: foreign.public_key().key_data().clone().into(),
+                data: b"x".to_vec(),
+                flags: 0,
+            })
+            .await
+            .is_err()
+    );
 
     // adding identities is refused (this agent is read-only by design)
-    assert!(client
-        .add_identity(AddIdentity {
-            credential: PrivateCredential::Key {
-                privkey: foreign.key_data().clone(),
-                comment: "sneaky".into(),
-            },
-        })
-        .await
-        .is_err());
+    assert!(
+        client
+            .add_identity(AddIdentity {
+                credential: PrivateCredential::Key {
+                    privkey: foreign.key_data().clone(),
+                    comment: "sneaky".into(),
+                },
+            })
+            .await
+            .is_err()
+    );
 
     // ...and the identity list is unchanged afterwards
     assert_eq!(client.request_identities().await.unwrap().len(), 2);
@@ -240,15 +245,14 @@ async fn debug_logging_never_dumps_agent_requests() {
     let script = write_fake_lpass(dir.path());
     let socket = dir.path().join("agent.sock");
     let config_path = dir.path().join("config.toml");
-    std::fs::write(
+    fixtures::write_config(
         &config_path,
         format!(
             "socket = \"{}\"\nconfirm = \"off\"\nlpass_path = \"{}\"\n[[keys]]\nid = \"1\"\n",
             socket.display(),
             script.display()
         ),
-    )
-    .unwrap();
+    );
     let stderr_path = dir.path().join("stderr.log");
     let stderr_file = std::fs::File::create(&stderr_path).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_lastpass-ssh-agent"))
@@ -288,6 +292,140 @@ async fn debug_logging_never_dumps_agent_requests() {
     );
 }
 
+/// An agent whose stderr is a file a service manager would have opened for
+/// it: created before the agent runs and readable by everyone.
+fn start_agent_logging_to_a_file(rust_log: &str) -> (AgentUnderTest, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let script = write_fake_lpass(dir.path());
+    let socket = dir.path().join("agent.sock");
+    let config_path = dir.path().join("config.toml");
+    fixtures::write_config(
+        &config_path,
+        format!(
+            "socket = \"{}\"\nconfirm = \"off\"\nlpass_path = \"{}\"\n[[keys]]\nid = \"1\"\n",
+            socket.display(),
+            script.display()
+        ),
+    );
+    let log_path = dir.path().join("stderr.log");
+    let log = std::fs::File::create(&log_path).unwrap();
+    log.set_permissions(std::fs::Permissions::from_mode(0o644))
+        .unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_lastpass-ssh-agent"))
+        .args(["--config", config_path.to_str().unwrap(), "start"])
+        .env("RUST_LOG", rust_log)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(log)
+        .spawn()
+        .unwrap();
+    let agent = AgentUnderTest {
+        child,
+        socket,
+        _dir: dir,
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !agent.socket.exists() {
+        assert!(Instant::now() < deadline, "agent socket never appeared");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    (agent, log_path)
+}
+
+#[test]
+fn a_log_file_opened_for_the_agent_is_made_owner_only() {
+    // The agent's umask never applied to this file, and by the time the
+    // socket exists the log already names the key being served.
+    let (_agent, log_path) = start_agent_logging_to_a_file("info");
+    let mode = std::fs::metadata(&log_path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let log = std::fs::read_to_string(&log_path).unwrap();
+    assert!(log.contains("serving key"), "nothing was logged:\n{log}");
+}
+
+#[tokio::test]
+async fn an_extension_name_reaches_the_debug_log_escaped() {
+    // The name is the client's, and the log can share a terminal with a
+    // prompt: an escape sequence in it would redraw what the user answers.
+    let (agent, log_path) = start_agent_logging_to_a_file("debug");
+    let mut client = connect(Binding::FilePath(agent.socket.clone()).try_into().unwrap()).unwrap();
+    let _ = client
+        .extension(Extension {
+            name: "x\u{1b}[2J\nKey: forged".into(),
+            details: Vec::new().into(),
+        })
+        .await;
+    // logged before the refusal is sent, so it is there once the reply is
+    let log = std::fs::read_to_string(&log_path).unwrap();
+    assert!(
+        log.contains("x\\x1b[2J\\x0aKey: forged"),
+        "the name is not in the log as escaped text:\n{log}"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::collection_is_never_read,
+    reason = "the Vec exists to hold connections open"
+)]
+fn a_client_past_the_connection_limit_waits_for_one_to_leave() {
+    // A connection costs the agent a descriptor for as long as its client
+    // keeps it, so only so many are served at once; the next is not turned
+    // away, only left in the queue until there is room.
+    let agent = start_agent();
+    let connect = || std::os::unix::net::UnixStream::connect(&agent.socket).unwrap();
+    let mut held: Vec<_> = (0..64).map(|_| connect()).collect();
+
+    // SSH_AGENTC_REQUEST_IDENTITIES
+    let mut waiting = connect();
+    std::io::Write::write_all(&mut waiting, &[0, 0, 0, 1, 11]).unwrap();
+    waiting
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let mut answer = [0; 5];
+    assert!(
+        std::io::Read::read_exact(&mut waiting, &mut answer).is_err(),
+        "the 65th client was served while 64 were connected"
+    );
+
+    held.pop();
+    waiting
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    std::io::Read::read_exact(&mut waiting, &mut answer).unwrap();
+    assert_eq!(answer[4], 12, "SSH_AGENT_IDENTITIES_ANSWER");
+}
+
+#[test]
+fn a_request_too_long_to_read_ends_that_connection_and_no_other() {
+    let agent = start_agent();
+    let connect = || std::os::unix::net::UnixStream::connect(&agent.socket).unwrap();
+
+    // a length one past the limit, and none of the body it announces
+    let mut hostile = connect();
+    std::io::Write::write_all(&mut hostile, &[0, 4, 0, 1]).unwrap();
+    hostile
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    let mut rest = Vec::new();
+    // closed without an answer, rather than left waiting for the body
+    assert_eq!(
+        std::io::Read::read_to_end(&mut hostile, &mut rest).unwrap(),
+        0
+    );
+
+    // SSH_AGENTC_REQUEST_IDENTITIES, answered as ever
+    let mut client = connect();
+    std::io::Write::write_all(&mut client, &[0, 0, 0, 1, 11]).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    let mut answer = [0; 5];
+    std::io::Read::read_exact(&mut client, &mut answer).unwrap();
+    assert_eq!(answer[4], 12, "SSH_AGENT_IDENTITIES_ANSWER");
+}
+
 #[tokio::test]
 async fn routine_traffic_is_not_logged_as_errors() {
     // The refusals a normal session produces — OpenSSH's per-connection
@@ -299,15 +437,14 @@ async fn routine_traffic_is_not_logged_as_errors() {
     let script = write_fake_lpass(dir.path());
     let socket = dir.path().join("agent.sock");
     let config_path = dir.path().join("config.toml");
-    std::fs::write(
+    fixtures::write_config(
         &config_path,
         format!(
             "socket = \"{}\"\nconfirm = \"off\"\nlpass_path = \"{}\"\n[[keys]]\nid = \"1\"\n",
             socket.display(),
             script.display()
         ),
-    )
-    .unwrap();
+    );
     let stderr_path = dir.path().join("stderr.log");
     let mut child = Command::new(env!("CARGO_BIN_EXE_lastpass-ssh-agent"))
         .args(["--config", config_path.to_str().unwrap(), "start"])
@@ -370,7 +507,7 @@ fn pinned_setup() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let script = write_fake_lpass(dir.path());
     let socket = dir.path().join("agent.sock");
     let config_path = dir.path().join("config.toml");
-    std::fs::write(
+    fixtures::write_config(
         &config_path,
         format!(
             "socket = \"{}\"\nconfirm = \"off\"\nlpass_path = \"{}\"\n\
@@ -378,8 +515,7 @@ fn pinned_setup() -> (tempfile::TempDir, PathBuf, PathBuf) {
             socket.display(),
             script.display()
         ),
-    )
-    .unwrap();
+    );
     (dir, socket, config_path)
 }
 
@@ -451,15 +587,14 @@ async fn a_second_start_with_auto_discovery_needs_no_vault_call_either() {
     let script = write_fake_lpass(dir.path());
     let socket = dir.path().join("agent.sock");
     let config_path = dir.path().join("config.toml");
-    std::fs::write(
+    fixtures::write_config(
         &config_path,
         format!(
             "socket = \"{}\"\nconfirm = \"off\"\nlpass_path = \"{}\"\n",
             socket.display(),
             script.display()
         ),
-    )
-    .unwrap();
+    );
 
     let first = spawn_agent(&config_path, &socket);
     wait_for_socket(&socket, true, "first start never bound the socket");

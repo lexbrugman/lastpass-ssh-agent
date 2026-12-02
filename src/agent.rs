@@ -8,12 +8,14 @@ use ssh_key::{PrivateKey, Signature};
 use zeroize::Zeroizing;
 
 use crate::approvals::{Answer, Approvals};
+use crate::binding::{Bindings, RefusedBinding};
 use crate::confirm::{ConfirmContext, Confirmer, Decision, PeerInfo, SessionBinding};
 use crate::interaction::InteractionGate;
 use crate::keystore::{KeyEntry, Served};
 use crate::lpass::{Access, LpassClient};
 use crate::passphrase::Unlocker;
 use crate::signing;
+use crate::wire;
 
 /// The agent proper. Holds no private-key material — only the public-key ->
 /// LastPass-item map and the means to fetch/confirm/sign.
@@ -48,9 +50,9 @@ pub struct LpassAgent {
     interaction: Arc<tokio::sync::Mutex<()>>,
     /// pid/uid of the connected client, filled in per session.
     peer: Option<PeerInfo>,
-    /// Hosts this connection has bound itself to, oldest hop first. Per
-    /// connection: a fresh session starts with none.
-    bindings: Vec<SessionBinding>,
+    /// Where this connection is bound. Per connection: a fresh session
+    /// starts unbound.
+    bindings: Bindings,
     /// The file the served identities may have been read from, so a signature
     /// that finds the vault contradicting it can discard it.
     remembered: Option<std::path::PathBuf>,
@@ -59,23 +61,19 @@ pub struct LpassAgent {
     refresher: Option<Arc<crate::refresh::Refresher>>,
 }
 
-/// A forwarded connection is driven by whoever holds the far end, and they
-/// can mint a valid binding per host key they control. Without a ceiling
-/// they could grow this list — and every confirmation prompt built from it —
-/// without bound. OpenSSH's agent uses the same limit.
-const MAX_SESSION_BINDINGS: usize = 16;
+/// The longest account name a request may log in as, or namespace it may sign
+/// under. Either is tens of bytes, and the longest account name any directory
+/// allows is about this; both are the requester's to fill, and a remembered
+/// approval keeps them until the vault locks.
+const MAX_NAME_BYTES: usize = 1024;
 
-/// A session id is a key-exchange hash, at most 64 bytes; OpenSSH's agent
-/// allows twice that. Kept for the connection's life, so bounded, or a peer
-/// could fill memory one signed binding at a time.
-const MAX_SESSION_ID_BYTES: usize = 128;
-
-/// A host key is a few hundred bytes, and a certificate over one a few
-/// kilobytes even listing every name the host answers to; this allows far
-/// more. Kept for the connection's life as the session id is, and a
-/// certificate's text fields are the peer's to fill, so without a cap the
-/// binding limit would bound nothing.
-const MAX_HOST_KEY_BYTES: usize = 64 * 1024;
+/// The most bcrypt-pbkdf rounds an encrypted key may declare. The count sits in
+/// the key file in the clear, the vault item is whoever wrote it's to fill,
+/// and the derivation runs on the thread every other request waits on — so an
+/// unbounded one stalls the whole agent for as long as its author likes.
+/// `ssh-keygen` writes a count in the tens, and `-a 100` is the usual advice
+/// for a slow one; this allows ten times that.
+const MAX_KDF_ROUNDS: u32 = 1024;
 
 impl LpassAgent {
     pub fn new(
@@ -94,7 +92,7 @@ impl LpassAgent {
             host_names,
             interaction: Arc::new(tokio::sync::Mutex::new(())),
             peer: None,
-            bindings: Vec::new(),
+            bindings: Bindings::default(),
             remembered: None,
             refresher: None,
         }
@@ -132,22 +130,6 @@ impl LpassAgent {
         }
     }
 
-    /// Record where this connection is bound, so the confirmation prompt
-    /// can say whether a request reached us over a forwarded agent.
-    ///
-    /// `session-bind@openssh.com` is what OpenSSH sends on every connection:
-    /// the far host's key, the session id, and that host's signature over
-    /// it. Verifying the signature is what makes the hop trustworthy — an
-    /// unverifiable binding is refused rather than displayed. (Refusing does
-    /// not lock the connection down: an attacker would simply send no
-    /// binding at all, so there is nothing to gain by poisoning it.)
-    ///
-    /// Decoded by `signing::session_bind` rather than the library's type,
-    /// which reads the host key as a plain key: a host with a certificate
-    /// sends the certificate, and `ssh` treats a refused binding as nothing
-    /// worse than a debug line — so the connection would carry on unbound,
-    /// and a request relayed over it would show neither the hop nor the
-    /// forwarding warning.
     fn handle_extension(&mut self, extension: &Extension) -> Response {
         // A client may ask what we support before using anything. Answering
         // matters: one that negotiates this way would otherwise never send a
@@ -159,115 +141,16 @@ impl LpassAgent {
             })
             .map_or(Response::Failure, Response::ExtensionResponse);
         }
-        // some other vendor extension: unsupported, as advertised
         if extension.name != SessionBind::NAME {
-            tracing::debug!(extension = %extension.name, "refusing unsupported extension");
-            return Response::Failure;
-        }
-        let Some(bind) = signing::session_bind(extension.details.as_ref()) else {
-            tracing::warn!("refusing a malformed session binding");
-            return Response::Failure;
-        };
-        if bind.session_id.len() > MAX_SESSION_ID_BYTES {
-            tracing::warn!(
-                "refusing a session binding whose session id is longer than any key exchange \
-                 produces"
+            // The name is the client's to choose, and this line can share a
+            // terminal with a prompt.
+            tracing::debug!(
+                extension = %crate::text::display_bounded(&extension.name),
+                "refusing unsupported extension"
             );
             return Response::Failure;
         }
-        if bind.host_key.len() > MAX_HOST_KEY_BYTES {
-            tracing::warn!(
-                "refusing a session binding whose host key is larger than any host sends"
-            );
-            return Response::Failure;
-        }
-        let host_key = match signing::bound_host_key(&bind) {
-            Ok(host_key) => host_key,
-            Err(e) => {
-                tracing::warn!("refusing a session binding: {e}");
-                return Response::Failure;
-            }
-        };
-        // OpenSSH's own rules for what may follow a binding. A hop that is
-        // not forwarding the agent is the connection's destination, and
-        // nothing binds after it. A binding seen before — the same host key
-        // for the same session — is a replay and changes nothing. The same
-        // session under another key is a peer rewriting the chain, and is
-        // refused. A key seen before with a new session is a new connection
-        // to a host already on the chain, and is appended like any other hop
-        // (OpenSSH's `process_ext_session_bind` does the same): one wildcard
-        // host certificate serves many hosts under one key, and `ssh -A a`
-        // then `ssh a` is a chain of two. Replaying a retained
-        // binding this way buys a peer nothing: what it moves the connection
-        // to is a signature good only for that session with that host, which
-        // the same peer could have by connecting to that host afresh — and
-        // the prompt names the host and warns of the forwarding either way.
-        if self.bindings.last().is_some_and(|last| !last.is_forwarding) {
-            tracing::warn!(
-                "refusing a session binding: this connection is already bound to its \
-                 destination"
-            );
-            return Response::Failure;
-        }
-        let host_fingerprint = host_key.fingerprint(ssh_key::HashAlg::Sha256).to_string();
-        // Compared as the bytes the host sent, not by fingerprint: two
-        // certificates over one key are two host keys, and a request bound
-        // to the second has to find the second recorded.
-        if self
-            .bindings
-            .iter()
-            .any(|seen| seen.host_key == bind.host_key && seen.session_id == bind.session_id)
-        {
-            return Response::Success;
-        }
-        if self
-            .bindings
-            .iter()
-            .any(|seen| seen.session_id == bind.session_id)
-        {
-            tracing::warn!(
-                "refusing a session binding: this session is already bound to another host key"
-            );
-            return Response::Failure;
-        }
-        if self.bindings.len() >= MAX_SESSION_BINDINGS {
-            tracing::warn!(
-                "refusing a session binding: this connection already has \
-                 {MAX_SESSION_BINDINGS}"
-            );
-            return Response::Failure;
-        }
-        tracing::debug!(host = %host_fingerprint, forwarding = bind.is_forwarding,
-            "session bound");
-        self.bindings.push(SessionBinding {
-            host_fingerprint,
-            // Named when a signature is actually asked for; see `host_names`.
-            host_name: None,
-            is_forwarding: bind.is_forwarding,
-            session_id: bind.session_id.to_vec(),
-            host_key: bind.host_key.to_vec(),
-        });
-        Response::Success
-    }
-
-    /// This connection's bindings, each with the name `known_hosts` gives its
-    /// host key, so the prompt can say "github.com" instead of 43 characters
-    /// of base64.
-    async fn named_bindings(&self) -> Vec<SessionBinding> {
-        let mut bindings = self.bindings.clone();
-        let fingerprints = bindings
-            .iter()
-            .map(|bind| bind.host_fingerprint.clone())
-            .collect();
-        // Fewer names than bindings if the lookup gave up; zip stops at the
-        // shorter side and the rest keep their fingerprints.
-        for (bind, name) in bindings
-            .iter_mut()
-            .zip(self.host_names.names_for(fingerprints).await)
-        {
-            bind.host_name = name;
-        }
-        bindings
+        self.bindings.bind(extension.details.as_ref())
     }
 
     /// The vault has just contradicted what this agent advertises for one item,
@@ -280,42 +163,78 @@ impl LpassAgent {
         let Some(path) = &self.remembered else {
             return;
         };
-        crate::identities::remove(path).unwrap_or_else(could_not_discard);
+        crate::files::remove_if_present(path).unwrap_or_else(could_not_discard);
         tracing::warn!(item = %item_id, path = %path.display(),
             "{why}, so the remembered identities were discarded — restart the agent to \
              serve what the vault holds");
     }
 
-    /// The private key's bytes from the vault, and whether the vault had to
-    /// be asked for the master password on the way.
-    async fn fetch_private_key(&self, entry: &KeyEntry, gate: &mut InteractionGate) -> Fetch {
+    /// The private key's bytes from the vault, and the answer the request
+    /// holds by the time they are fetched — which is not always the one it
+    /// came with.
+    async fn fetch_private_key(
+        &self,
+        asked: &Asked<'_>,
+        mut answer: Answer,
+        gate: &mut InteractionGate,
+    ) -> Result<(Answer, Fetch), AgentError> {
+        let entry = asked.entry;
         // Without asking first, and without the gate: with the password held,
         // or the vault open in a shell, this is the whole fetch, and requests
         // that never reach the user run side by side. Only a vault found
-        // locked is asked — under the gate, because a master-password prompt
-        // is an interaction like any other, and the gate is what keeps it off
-        // a screen another request's dialog is on.
-        match self
-            .lpass
-            .show_field(&entry.item_id, "Private Key", Access::Signing)
-            .await
-        {
-            Err(crate::lpass::LpassError::Locked) => {
-                gate.enter().await;
-                // With the gate held, an ask counted here can only be this
-                // request's own.
-                let before = self.approvals.unlocks();
-                let key = self
-                    .lpass
-                    .show_field(&entry.item_id, "Private Key", Access::Asking)
-                    .await;
-                Fetch {
-                    key,
-                    asked: self.approvals.unlocks() != before,
-                }
+        // locked is asked — and never on the strength of an answer from
+        // memory. That was given while the vault was open, and the lock ends
+        // it the moment it is seen, before any wait: the request gets a new
+        // answer and looks again. So a no leaves the vault as locked as it
+        // was found, nobody is asked for the master password by a request
+        // that could not have used it, and one that went on a yes given to
+        // another while it waited still does not ask.
+        loop {
+            let unasked = self
+                .lpass
+                .show_field(&entry.item_id, "Private Key", Access::Signing)
+                .await;
+            if !matches!(unasked, Err(crate::lpass::LpassError::Locked)) {
+                return Ok((
+                    answer,
+                    Fetch {
+                        key: unasked,
+                        asked: false,
+                    },
+                ));
             }
-            key => Fetch { key, asked: false },
+            let Answer::Remembered(epoch) = answer else {
+                break;
+            };
+            self.approvals.found_locked_in(epoch);
+            tracing::info!(item = %entry.item_id, key = %entry.name,
+                "the vault has locked since this was approved, so it is asked again before \
+                 the vault is opened");
+            answer = self.approval_for(asked, gate).await?;
+            // A yes given just now may ask, and its request holds the gate
+            // already. One from memory was given to another request while
+            // this one waited, and the vault is probably open: look again.
+            if !matches!(answer, Answer::Remembered(_)) {
+                break;
+            }
         }
+        // Under the gate, because a master-password prompt is an interaction
+        // like any other, and the gate is what keeps it off a screen another
+        // request's dialog is on. With it held, an ask counted here can only
+        // be this request's own.
+        gate.enter().await;
+        let before = self.approvals.unlocks();
+        let key = self
+            .lpass
+            .show_field(&entry.item_id, "Private Key", Access::Asking)
+            .await;
+        Ok((
+            answer,
+            Fetch {
+                key,
+                asked: self.approvals.unlocks() != before,
+            },
+        ))
     }
 
     /// Everything that touches the private key, in one place.
@@ -367,6 +286,17 @@ impl LpassAgent {
             return Err("private key does not match the advertised public key — vault item changed since startup?".into());
         }
 
+        // Before a passphrase is asked for or anything is derived, for the
+        // same reason as the check above: this request is refused regardless.
+        if let ssh_key::Kdf::Bcrypt { rounds, .. } = key.kdf()
+            && *rounds > MAX_KDF_ROUNDS
+        {
+            return Err(format!(
+                "private key declares {rounds} KDF rounds, more than the {MAX_KDF_ROUNDS} \
+                 this agent derives — re-encrypt it with fewer (ssh-keygen -p -a 100)"
+            ));
+        }
+
         // Only an encrypted key resolves a passphrase at all: an unencrypted
         // one never fetches the field, never prompts, and costs nothing.
         if key.is_encrypted() {
@@ -380,45 +310,86 @@ impl LpassAgent {
         // `key` (and the encrypted original) zeroize on drop here.
     }
 
+    /// What the prompt for this request shows, over `bindings`.
+    fn context_for(&self, asked: &Asked<'_>, bindings: Vec<SessionBinding>) -> ConfirmContext {
+        ConfirmContext {
+            user: asked.user.map(<[u8]>::to_vec),
+            namespace: asked.namespace.map(<[u8]>::to_vec),
+            unverified_destination: asked.unverified_destination,
+            // only a direct login's refusal gets this far
+            unchecked_host: self.bindings.refused().is_some(),
+            ..ConfirmContext::new(asked.entry, self.peer, bindings)
+        }
+    }
+
+    /// The question an approval of `ctx` is remembered under, when it may be
+    /// remembered at all.
+    ///
+    /// Past the first hop, a host the request does not name is the forwarded
+    /// side's claim: an approval for it is not remembered, or whoever made
+    /// the claim could reuse it for a session of their choosing — unless the
+    /// config says to anyway.
+    fn question_for(&self, ctx: &ConfirmContext) -> Option<String> {
+        (!ctx.unverified_destination || self.approvals.remembers_unverified())
+            .then(|| crate::confirm::approval_question(ctx))
+            .flatten()
+    }
+
+    /// The lock epoch `question` was approved in, when that approval stands.
+    fn remembered(&self, question: Option<&str>) -> Option<u64> {
+        question.and_then(|question| self.approvals.remembered_in(question))
+    }
+
     /// The user's answer for this request: remembered, or asked for now.
     ///
     /// A denial ends the request here.
     async fn approval_for(
         &self,
-        entry: &KeyEntry,
+        asked: &Asked<'_>,
         gate: &mut InteractionGate,
     ) -> Result<Answer, AgentError> {
+        let entry = asked.entry;
         // The host lookup first: it can wait on the filesystem, and nothing
         // about it needs the user, so no other request should stand behind it.
-        let bindings = self.named_bindings().await;
-        let mut ctx = ConfirmContext::new(entry, self.peer, bindings);
-        let mut question = crate::confirm::approval_question(&ctx);
-        let remembered = |question: &Option<String>| {
-            question
-                .as_deref()
-                .and_then(|question| self.approvals.remembered_in(question))
-        };
+        let bindings = self.bindings.named(&self.host_names).await;
+        let mut ctx = self.context_for(asked, bindings);
+        let mut question = self.question_for(&ctx);
         // Asked again once the gate is held: a second request with the same
         // question, arriving while the first was on screen, would otherwise
         // put a second prompt up for an answer just given. The context is
         // rebuilt there too, so what the prompt shows and what is remembered
         // are one snapshot of the requester, taken now rather than before
-        // the wait. A request answered from memory takes no gate here, and
-        // the one wait it can still meet — the vault turning out locked
-        // under it — voids that answer when the request settles.
-        let mut answered = remembered(&question);
+        // the wait. A request answered from memory takes no gate here; the
+        // vault turning out locked under it ends that answer, and
+        // `fetch_private_key` comes back here for a new one before the vault
+        // is opened.
+        let mut answered = self.remembered(question.as_deref());
         if answered.is_none() {
             gate.enter().await;
-            ctx = ConfirmContext::new(entry, self.peer, ctx.bindings);
-            question = crate::confirm::approval_question(&ctx);
-            answered = remembered(&question);
+            ctx = self.context_for(asked, ctx.bindings);
+            question = self.question_for(&ctx);
+            answered = self.remembered(question.as_deref());
         }
         if let Some(epoch) = answered {
             tracing::info!(item = %entry.item_id, key = %entry.name,
                 "signature approved as before, for the same requester and hosts");
             return Ok(Answer::Remembered(epoch));
         }
-        match self.confirmer.confirm(&ctx).await {
+        // What the yes about to be asked for covers, by the rule `settle`
+        // files it under: remembering is on, and this is a question that can
+        // be remembered at all.
+        ctx.remembered = question.is_some() && self.approvals.remembers();
+        self.ask(entry, &ctx, question).await
+    }
+
+    /// Put the prompt up. `question` is what a yes is remembered under.
+    async fn ask(
+        &self,
+        entry: &KeyEntry,
+        ctx: &ConfirmContext,
+        question: Option<String>,
+    ) -> Result<Answer, AgentError> {
+        match self.confirmer.confirm(ctx).await {
             Decision::Approve => Ok(Answer::Given {
                 question,
                 epoch: self.approvals.epoch(),
@@ -434,12 +405,118 @@ impl LpassAgent {
             }
         }
     }
+
+    /// Whom a request on a bound connection logs in as, and whether it names
+    /// the host it is for. An unbound connection has neither.
+    ///
+    /// On a bound connection, what is signed has to be a userauth request
+    /// for the session bound last — OpenSSH's own rule. A binding is a
+    /// host's signature over a session id, replayable by anyone who has
+    /// ever connected to that host, so without this a request for one host
+    /// could wear another's binding and the prompt would name the wrong
+    /// host; and data that is not a userauth request at all is not what
+    /// `ssh` sends on a bound connection.
+    ///
+    /// Past the first hop the binding itself is the forwarded side's to
+    /// send, with a session id of its choosing: only a request that names
+    /// its server is held to the host the prompt shows. One that does not
+    /// is still signed — plenty of servers offer nothing else — and the
+    /// prompt says what it cannot vouch for.
+    fn login_for(&self, entry: &KeyEntry, data: &[u8]) -> Result<Login, AgentError> {
+        let Some(bound) = self.bindings.chain().last() else {
+            return Ok(Login::default());
+        };
+        let public_key = entry.public.to_bytes().unwrap_or_else(unencodable);
+        match wire::userauth_request(data, &public_key, &bound.host_key) {
+            Some(userauth) if userauth.session_id == bound.session_id => {
+                if userauth.user.len() > MAX_NAME_BYTES {
+                    tracing::warn!(item = %entry.item_id, key = %entry.name,
+                        "refusing to sign: the request logs in as a name longer than \
+                         any account's");
+                    return Err(AgentError::Failure);
+                }
+                Ok(Login {
+                    user: Some(userauth.user.to_vec()),
+                    unverified_destination: self.bindings.chain().len() > 1 && !userauth.host_bound,
+                })
+            }
+            Some(_) => {
+                tracing::warn!(item = %entry.item_id, key = %entry.name,
+                    host = %bound.host_fingerprint,
+                    "refusing to sign: the request is for a session other than the one \
+                     this connection is bound to");
+                Err(AgentError::Failure)
+            }
+            None => {
+                tracing::warn!(item = %entry.item_id, key = %entry.name,
+                    "refusing to sign: a bound connection asked for something other than \
+                     a userauth request");
+                Err(AgentError::Failure)
+            }
+        }
+    }
+
+    /// The namespace a request signs under, for the prompt.
+    ///
+    /// Off a bound connection anything is signed, so the prompt says which
+    /// kind of anything this is when the data says so itself. Only for a key
+    /// that is confirmed: with nothing shown and nothing remembered, a
+    /// namespace's length is no reason to refuse.
+    fn namespace_for(&self, entry: &KeyEntry, data: &[u8]) -> Result<Option<Vec<u8>>, AgentError> {
+        if entry.confirm
+            && self.bindings.chain().is_empty()
+            && let Some(signed_under) = wire::sshsig_namespace(data)
+        {
+            if signed_under.len() > MAX_NAME_BYTES {
+                tracing::warn!(item = %entry.item_id, key = %entry.name,
+                    "refusing to sign: the request signs under a namespace longer than any \
+                     application's");
+                return Err(AgentError::Failure);
+            }
+            Ok(Some(signed_under.to_vec()))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Log how the request ended and answer it. `voided` is `settle` finding
+    /// the answer no longer covers the signature it was given for.
+    fn conclude(
+        &self,
+        entry: &KeyEntry,
+        signed: Result<Signature, String>,
+        voided: bool,
+    ) -> Result<Signature, AgentError> {
+        match signed {
+            // A signature that failed says why; an answer voided under it is
+            // beside the point.
+            Ok(_) if voided => {
+                tracing::warn!(item = %entry.item_id, key = %entry.name,
+                    "the vault locked during this request, so the remembered approval no \
+                     longer covers it — retry, and confirm");
+                Err(AgentError::Failure)
+            }
+            Ok(signature) => {
+                tracing::info!(item = %entry.item_id, key = %entry.name,
+                    algorithm = %signature.algorithm(), "signature issued");
+                if let Some(refresher) = &self.refresher {
+                    refresher.after_signature();
+                }
+                Ok(signature)
+            }
+            Err(reason) => {
+                // `reason` never contains key material — only error summaries.
+                tracing::warn!(item = %entry.item_id, key = %entry.name,
+                    "signature failed: {reason}");
+                Err(AgentError::Failure)
+            }
+        }
+    }
 }
 
 /// A public key that parsed cannot fail to encode, so this is excluded from
 /// coverage rather than pretended testable; an empty encoding matches no
 /// request, which refuses the signature.
-/// (`unwrap_or_else` dictates the by-value signature.)
 #[expect(
     clippy::needless_pass_by_value,
     reason = "unwrap_or_else requires FnOnce(ssh_key::Error)"
@@ -448,6 +525,26 @@ impl LpassAgent {
 fn unencodable(e: ssh_key::Error) -> Vec<u8> {
     tracing::warn!("cannot encode the advertised public key: {e}");
     Vec::new()
+}
+
+/// What a request asks to have signed, as far as the user is told of it.
+#[derive(Clone, Copy)]
+struct Asked<'a> {
+    entry: &'a KeyEntry,
+    /// Whom the request logs in as, when it is a login that says.
+    user: Option<&'a [u8]>,
+    /// What it signs under, when it is no login.
+    namespace: Option<&'a [u8]>,
+    unverified_destination: bool,
+}
+
+/// What a request on a bound connection says of the login it is for.
+#[derive(Default)]
+struct Login {
+    user: Option<Vec<u8>>,
+    /// The request is past the first hop and does not name its server, so
+    /// the host the prompt shows is the forwarded side's claim.
+    unverified_destination: bool,
 }
 
 /// What fetching a private key came to.
@@ -473,12 +570,11 @@ fn could_not_discard(e: crate::error::Error) {
 impl Session for LpassAgent {
     /// Dispatch every request ourselves.
     ///
-    /// The default dispatcher signals a refusal by returning `Err`, and
-    /// ssh-agent-lib logs every `Err` at ERROR — but an extension probe and a
-    /// user pressing Deny are protocol answers, not faults, so they are
-    /// returned as such. The bytes on the wire are unchanged
-    /// (`SSH_AGENT_FAILURE` either way), and the library's own logging stays
-    /// on for faults that really are faults.
+    /// The default dispatcher signals a refusal by returning `Err`, the way it
+    /// reports a fault — but an extension probe and a user pressing Deny are
+    /// protocol answers, not faults, so they are returned as such and `Err`
+    /// is left meaning what it says. The bytes on the wire are the same
+    /// (`SSH_AGENT_FAILURE` either way).
     async fn handle(&mut self, message: Request) -> Result<Response, AgentError> {
         Ok(match message {
             Request::RequestIdentities => {
@@ -531,40 +627,28 @@ impl Session for LpassAgent {
             return Err(AgentError::Failure);
         };
 
-        // On a bound connection, what is signed has to be a userauth request
-        // for the session bound last — OpenSSH's own rule. A binding is a
-        // host's signature over a session id, replayable by anyone who has
-        // ever connected to that host, so without this a request for one host
-        // could wear another's binding and the prompt would name the wrong
-        // host; and data that is not a userauth request at all is not what
-        // `ssh` sends on a bound connection.
-        if let Some(bound) = self.bindings.last() {
-            let public_key = entry.public.to_bytes().unwrap_or_else(unencodable);
-            match signing::userauth_session_id(&request.data, &public_key, &bound.host_key) {
-                Some(session_id) if session_id == bound.session_id => {}
-                Some(_) => {
-                    tracing::warn!(item = %entry.item_id, key = %entry.name,
-                        host = %bound.host_fingerprint,
-                        "refusing to sign: the request is for a session other than the one \
-                         this connection is bound to");
-                    return Err(AgentError::Failure);
-                }
-                None => {
-                    tracing::warn!(item = %entry.item_id, key = %entry.name,
-                        "refusing to sign: a bound connection asked for something other than \
-                         a userauth request");
-                    return Err(AgentError::Failure);
-                }
-            }
+        if matches!(self.bindings.refused(), Some(RefusedBinding::Forwarded)) {
+            tracing::warn!(item = %entry.item_id, key = %entry.name,
+                "refusing to sign: this connection is forwarded through a host whose \
+                 binding was refused, so where the request comes from is unknown");
+            return Err(AgentError::Failure);
         }
 
+        let login = self.login_for(entry, &request.data)?;
+        let namespace = self.namespace_for(entry, &request.data)?;
+
+        let asked = Asked {
+            entry,
+            user: login.user.as_deref(),
+            namespace: namespace.as_deref(),
+            unverified_destination: login.unverified_destination,
+        };
         let answer = if entry.confirm {
-            self.approval_for(entry, &mut gate).await?
+            self.approval_for(&asked, &mut gate).await?
         } else {
             Answer::NotNeeded
         };
-
-        let fetch = self.fetch_private_key(entry, &mut gate).await;
+        let (answer, fetch) = self.fetch_private_key(&asked, answer, &mut gate).await?;
         let signed = self
             .sign_with(entry, fetch.key, &request.data, request.flags, &mut gate)
             .await;
@@ -572,30 +656,7 @@ impl Session for LpassAgent {
             .approvals
             .settle(answer, fetch.asked, signed.is_ok())
             .is_err();
-        match signed {
-            // A signature that failed says why; an answer voided under it is
-            // beside the point.
-            Ok(_) if voided => {
-                tracing::warn!(item = %entry.item_id, key = %entry.name,
-                    "the vault locked during this request, so the remembered approval no \
-                     longer covers it — retry, and confirm");
-                Err(AgentError::Failure)
-            }
-            Ok(signature) => {
-                tracing::info!(item = %entry.item_id, key = %entry.name,
-                    algorithm = %signature.algorithm(), "signature issued");
-                if let Some(refresher) = &self.refresher {
-                    refresher.after_signature();
-                }
-                Ok(signature)
-            }
-            Err(reason) => {
-                // `reason` never contains key material — only error summaries.
-                tracing::warn!(item = %entry.item_id, key = %entry.name,
-                    "signature failed: {reason}");
-                Err(AgentError::Failure)
-            }
-        }
+        self.conclude(entry, signed, voided)
     }
 }
 
@@ -603,6 +664,7 @@ impl Session for LpassAgent {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+    use crate::binding::{MAX_HOST_KEY_BYTES, MAX_SESSION_BINDINGS, MAX_SESSION_ID_BYTES};
     use crate::config::Config;
     use crate::confirm::NoConfirmer;
     use crate::keystore::KeyStore;
@@ -610,38 +672,9 @@ mod tests {
     use crate::passphrase::{NoPrompt, PassphrasePrompt, PassphraseRequest, PromptError};
     use signature::Verifier;
     use ssh_agent_lib::proto::signature as sigflag;
+    use std::assert_matches;
 
-    /// Types a fixed passphrase and counts how often it was asked, so a test
-    /// can prove the vault took precedence.
-    #[derive(Default)]
-    struct TypedPassphrase {
-        secret: Vec<u8>,
-        calls: std::sync::Mutex<usize>,
-    }
-
-    impl TypedPassphrase {
-        fn new(secret: &[u8]) -> Arc<Self> {
-            Arc::new(Self {
-                secret: secret.to_vec(),
-                calls: std::sync::Mutex::new(0),
-            })
-        }
-        fn was_asked(&self) -> bool {
-            *self.calls.lock().unwrap() > 0
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl PassphrasePrompt for TypedPassphrase {
-        async fn prompt(
-            &self,
-            _request: &PassphraseRequest,
-        ) -> Result<Zeroizing<Vec<u8>>, PromptError> {
-            *self.calls.lock().unwrap() += 1;
-            Ok(Zeroizing::new(self.secret.clone()))
-        }
-    }
-
+    use crate::testutil::FakePrompt;
     use crate::testutil::fixtures::*;
 
     fn init_tracing() {
@@ -705,6 +738,16 @@ mod tests {
 
     /// The same in the host-bound form, naming `host` as the server.
     fn userauth_to(session_id: &[u8], public: &str, host: Option<&PrivateKey>) -> Vec<u8> {
+        userauth_as(b"user", session_id, public, host)
+    }
+
+    /// The same, logging in as `user`.
+    fn userauth_as(
+        user: &[u8],
+        session_id: &[u8],
+        public: &str,
+        host: Option<&PrivateKey>,
+    ) -> Vec<u8> {
         let string = |value: &[u8]| {
             let mut out = u32::try_from(value.len()).unwrap().to_be_bytes().to_vec();
             out.extend_from_slice(value);
@@ -713,7 +756,7 @@ mod tests {
         let key = ssh_key::PublicKey::from_openssh(public.trim()).unwrap();
         let mut data = string(session_id);
         data.push(50);
-        data.extend(string(b"user"));
+        data.extend(string(user));
         data.extend(string(b"ssh-connection"));
         data.extend(string(host.map_or(&b"publickey"[..], |_| {
             b"publickey-hostbound-v00@openssh.com"
@@ -852,9 +895,9 @@ mod tests {
                     (OnFetch::Ask | OnFetch::AskAndFail, false) => {
                         return Err(crate::lpass::LpassError::Locked);
                     }
-                    (OnFetch::Ask, true) => self.epoch.unlocked(),
+                    (OnFetch::Ask, true) => self.epoch.asked(),
                     (OnFetch::AskAndFail, true) => {
-                        self.epoch.unlocked();
+                        self.epoch.asked();
                         return Err(crate::lpass::LpassError::NoMasterPassword(
                             "dismissed".into(),
                         ));
@@ -869,6 +912,103 @@ mod tests {
         ) -> Result<Vec<crate::lpass::ItemSummary>, crate::lpass::LpassError> {
             self.vault.ls(access).await
         }
+    }
+
+    /// A vault whose first fetch is kept waiting, as a call is while another
+    /// request's prompt for the master password is up, and answers once that
+    /// password has been typed.
+    struct FedAfterWaiting {
+        vault: Arc<MockLpass>,
+        fetched: std::sync::atomic::AtomicBool,
+        waiting: tokio::sync::Notify,
+        fed: tokio::sync::Notify,
+    }
+    #[async_trait::async_trait]
+    impl LpassClient for FedAfterWaiting {
+        async fn show_field(
+            &self,
+            item_id: &str,
+            field: &str,
+            access: Access,
+        ) -> Result<Zeroizing<Vec<u8>>, crate::lpass::LpassError> {
+            if !self.fetched.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                self.waiting.notify_one();
+                self.fed.notified().await;
+            }
+            self.vault.show_field(item_id, field, access).await
+        }
+        async fn ls(
+            &self,
+            access: Access,
+        ) -> Result<Vec<crate::lpass::ItemSummary>, crate::lpass::LpassError> {
+            self.vault.ls(access).await
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ask_ends_the_approval_of_a_request_fed_what_it_produced() {
+        init_tracing();
+        let vault = Arc::new(MockLpass::logged_in().with_ed25519("1"));
+        let config: Config = toml::from_str("[[keys]]\nid = \"1\"").unwrap();
+        let store = Served::new(
+            KeyStore::load(&*vault, &config.keys, &config)
+                .await
+                .unwrap(),
+        );
+        let epoch = Arc::new(crate::approvals::LockEpoch::default());
+        let approvals = Arc::new(Approvals::new(true, epoch.clone()));
+        let client = Arc::new(FedAfterWaiting {
+            vault,
+            fetched: std::sync::atomic::AtomicBool::new(false),
+            waiting: tokio::sync::Notify::new(),
+            fed: tokio::sync::Notify::new(),
+        });
+        let confirmer = Arc::new(CountingConfirmer::default());
+        let mut agent = LpassAgent::new(
+            store,
+            client.clone(),
+            confirmer.clone(),
+            Arc::new(Unlocker::new(client.clone(), Arc::new(NoPrompt))),
+            no_host_names(),
+        )
+        .with_approvals(approvals.clone())
+        .with_peer(Some(PeerInfo {
+            pid: Some(std::process::id().cast_signed()),
+            uid: 501,
+        }));
+        // approved while a shell had the vault open, and remembered
+        let served = agent.store.current();
+        let question = crate::confirm::approval_question(&ConfirmContext::new(
+            served.entries().next().unwrap(),
+            agent.peer,
+            Vec::new(),
+        ))
+        .unwrap();
+        approvals.remember_in(question, 0);
+
+        // Answered from memory, and waiting on the vault when some other
+        // request finds it locked and has to ask.
+        let mut connection = agent.with_peer(agent.peer);
+        let waited = tokio::spawn(async move {
+            connection
+                .sign(sign_request(ED25519_PUB, b"waited", 0))
+                .await
+        });
+        client.waiting.notified().await;
+        epoch.asked();
+
+        // The password is typed and this request is handed it. What it was
+        // approved under ended with the ask, so it does not sign.
+        client.fed.notify_one();
+        assert!(waited.await.unwrap().is_err());
+        assert_eq!(*confirmer.0.lock().unwrap(), 0);
+
+        // and the retry is asked
+        agent
+            .sign(sign_request(ED25519_PUB, b"retry", 0))
+            .await
+            .unwrap();
+        assert_eq!(*confirmer.0.lock().unwrap(), 1);
     }
 
     #[tokio::test]
@@ -918,15 +1058,15 @@ mod tests {
         );
 
         // answered from memory, then the vault turns out locked under it:
-        // refused, not signed
+        // asked afresh before the vault is opened, and signed on that yes
         on_fetch(OnFetch::Ask);
-        assert!(agent.sign(sign(b"three")).await.is_err());
+        agent.sign(sign(b"three")).await.unwrap();
         assert_eq!(
             *asked.0.lock().unwrap(),
-            1,
-            "never asked, so not silently confirmed"
+            2,
+            "not signed on the answer the lock had ended"
         );
-        // the retry is in the new epoch: asked, and signed
+        // and that yes, given across the unlock, is the one remembered now
         on_fetch(OnFetch::Nothing);
         agent.sign(sign(b"four")).await.unwrap();
         assert_eq!(*asked.0.lock().unwrap(), 2);
@@ -945,15 +1085,174 @@ mod tests {
         assert_eq!(*asked.0.lock().unwrap(), 4);
 
         // a prompt dismissed leaves the vault as locked as it was found, and
-        // ends what was approved before just the same: the request fails, and
-        // the next one asks even once the vault is open again
+        // ends what was approved before just the same: the request is asked
+        // afresh, fails at the prompt, and the next one asks again even once
+        // the vault is open — once for the lock found, once for the ask
         on_fetch(OnFetch::AskAndFail);
         let before = epoch.current();
         assert!(agent.sign(sign(b"eight")).await.is_err());
-        assert_eq!(epoch.current(), before + 1);
+        assert_eq!(*asked.0.lock().unwrap(), 5);
+        assert_eq!(epoch.current(), before + 2);
         on_fetch(OnFetch::Nothing);
         agent.sign(sign(b"nine")).await.unwrap();
-        assert_eq!(*asked.0.lock().unwrap(), 5);
+        assert_eq!(*asked.0.lock().unwrap(), 6);
+    }
+
+    /// Approves once and denies from then on, counting how often it was asked.
+    #[derive(Default)]
+    struct OnceThenDeny(std::sync::Mutex<usize>);
+    #[async_trait::async_trait]
+    impl Confirmer for OnceThenDeny {
+        async fn confirm(&self, _ctx: &ConfirmContext) -> Decision {
+            let mut asked = self.0.lock().unwrap();
+            *asked += 1;
+            if *asked == 1 {
+                Decision::Approve
+            } else {
+                Decision::Deny
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_no_to_a_request_that_found_the_vault_locked_leaves_it_locked() {
+        init_tracing();
+        let vault = Arc::new(MockLpass::logged_in().with_ed25519("1"));
+        let config: Config = toml::from_str("[[keys]]\nid = \"1\"").unwrap();
+        let store = Served::new(
+            KeyStore::load(&*vault, &config.keys, &config)
+                .await
+                .unwrap(),
+        );
+        let epoch = Arc::new(crate::approvals::LockEpoch::default());
+        let mode = Arc::new(std::sync::Mutex::new(OnFetch::Nothing));
+        let client: Arc<dyn LpassClient> = Arc::new(LockingOnFetch {
+            vault,
+            epoch: epoch.clone(),
+            mode: mode.clone(),
+        });
+        let confirmer = Arc::new(OnceThenDeny::default());
+        let mut agent = LpassAgent::new(
+            store,
+            client.clone(),
+            confirmer.clone(),
+            Arc::new(Unlocker::new(client, Arc::new(NoPrompt))),
+            no_host_names(),
+        )
+        .with_approvals(Arc::new(Approvals::new(true, epoch.clone())))
+        .with_peer(Some(PeerInfo {
+            pid: Some(std::process::id().cast_signed()),
+            uid: 501,
+        }));
+
+        // approved with the vault open, and remembered
+        agent
+            .sign(sign_request(ED25519_PUB, b"one", 0))
+            .await
+            .unwrap();
+
+        // The vault locks unseen. The next request is answered from memory,
+        // finds it locked, and is asked again — before anyone is asked for
+        // the master password, so a no ends it with the vault still shut.
+        *mode.lock().unwrap() = OnFetch::Ask;
+        assert!(
+            agent
+                .sign(sign_request(ED25519_PUB, b"two", 0))
+                .await
+                .is_err()
+        );
+        assert_eq!(*confirmer.0.lock().unwrap(), 2);
+        assert_eq!(
+            epoch.unlocks(),
+            0,
+            "the master password was never asked for"
+        );
+    }
+
+    /// A vault found locked by a request whose answer came from memory —
+    /// after some other request had asked for the master password and been
+    /// approved for the same thing, which `meanwhile` stands for.
+    struct LockedAfterAnotherAsked {
+        vault: Arc<MockLpass>,
+        found: std::sync::atomic::AtomicBool,
+        meanwhile: Box<dyn Fn() + Send + Sync>,
+    }
+    #[async_trait::async_trait]
+    impl LpassClient for LockedAfterAnotherAsked {
+        async fn show_field(
+            &self,
+            item_id: &str,
+            field: &str,
+            access: Access,
+        ) -> Result<Zeroizing<Vec<u8>>, crate::lpass::LpassError> {
+            if !self.found.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                (self.meanwhile)();
+                return Err(crate::lpass::LpassError::Locked);
+            }
+            self.vault.show_field(item_id, field, access).await
+        }
+        async fn ls(
+            &self,
+            access: Access,
+        ) -> Result<Vec<crate::lpass::ItemSummary>, crate::lpass::LpassError> {
+            self.vault.ls(access).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_that_waited_out_anothers_unlock_goes_on_the_yes_given_there() {
+        init_tracing();
+        let vault = Arc::new(MockLpass::logged_in().with_ed25519("1"));
+        let config: Config = toml::from_str("[[keys]]\nid = \"1\"").unwrap();
+        let store = Served::new(
+            KeyStore::load(&*vault, &config.keys, &config)
+                .await
+                .unwrap(),
+        );
+        let peer = Some(PeerInfo {
+            pid: Some(std::process::id().cast_signed()),
+            uid: 501,
+        });
+        let question = crate::confirm::approval_question(&ConfirmContext::new(
+            store.current().entries().next().unwrap(),
+            peer,
+            Vec::new(),
+        ))
+        .unwrap();
+        let epoch = Arc::new(crate::approvals::LockEpoch::default());
+        let approvals = Arc::new(Approvals::new(true, epoch.clone()));
+        // approved while a shell had the vault open
+        approvals.remember_in(question.clone(), 0);
+        let client = Arc::new(LockedAfterAnotherAsked {
+            vault,
+            found: std::sync::atomic::AtomicBool::new(false),
+            meanwhile: {
+                let approvals = approvals.clone();
+                Box::new(move || {
+                    epoch.asked();
+                    approvals.remember_in(question.clone(), 1);
+                })
+            },
+        });
+        let confirmer = Arc::new(CountingConfirmer::default());
+        let mut agent = LpassAgent::new(
+            store,
+            client.clone(),
+            confirmer.clone(),
+            Arc::new(Unlocker::new(client, Arc::new(NoPrompt))),
+            no_host_names(),
+        )
+        .with_approvals(approvals.clone())
+        .with_peer(peer);
+
+        // The same question was put, and answered, by the request that did
+        // the unlocking: this one is not asked it a second time.
+        agent
+            .sign(sign_request(ED25519_PUB, b"waited", 0))
+            .await
+            .unwrap();
+        assert_eq!(*confirmer.0.lock().unwrap(), 0);
+        assert_eq!(approvals.epoch(), 1, "the lock was already known of");
     }
 
     #[tokio::test]
@@ -1050,10 +1349,12 @@ mod tests {
             uid: 501,
         }));
         assert_eq!(session.request_identities().await.unwrap().len(), 1);
-        assert!(session
-            .sign(sign_request(ED25519_PUB, b"via peer session", 0))
-            .await
-            .is_ok());
+        assert!(
+            session
+                .sign(sign_request(ED25519_PUB, b"via peer session", 0))
+                .await
+                .is_ok()
+        );
     }
 
     #[tokio::test]
@@ -1063,10 +1364,12 @@ mod tests {
                 .with_ed25519_public("1")
                 .with_field("1", "Private Key", b"");
         let mut agent = agent_with(client, "confirm = \"off\"\n[[keys]]\nid = \"1\"").await;
-        assert!(agent
-            .sign(sign_request(ED25519_PUB, b"payload", 0))
-            .await
-            .is_err());
+        assert!(
+            agent
+                .sign(sign_request(ED25519_PUB, b"payload", 0))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -1087,10 +1390,12 @@ mod tests {
     async fn unknown_key_fails() {
         let client = MockLpass::logged_in().with_ed25519_public("1");
         let mut agent = agent_with(client, "confirm = \"off\"\n[[keys]]\nid = \"1\"").await;
-        assert!(agent
-            .sign(sign_request(RSA_PUB, b"payload", sigflag::RSA_SHA2_256))
-            .await
-            .is_err());
+        assert!(
+            agent
+                .sign(sign_request(RSA_PUB, b"payload", sigflag::RSA_SHA2_256))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -1104,10 +1409,12 @@ mod tests {
         )
         .await;
 
-        assert!(agent
-            .sign(sign_request(ED25519_PUB, b"payload", 0))
-            .await
-            .is_err());
+        assert!(
+            agent
+                .sign(sign_request(ED25519_PUB, b"payload", 0))
+                .await
+                .is_err()
+        );
         assert!(
             client
                 .fetch_log
@@ -1138,10 +1445,12 @@ mod tests {
             no_host_names(),
         );
 
-        assert!(agent
-            .sign(sign_request(ED25519_PUB, b"payload", 0))
-            .await
-            .is_err());
+        assert!(
+            agent
+                .sign(sign_request(ED25519_PUB, b"payload", 0))
+                .await
+                .is_err()
+        );
         // next request still served
         assert_eq!(agent.request_identities().await.unwrap().len(), 1);
     }
@@ -1156,7 +1465,7 @@ mod tests {
         // prompt for a signature that is refused regardless, and in `keychain`
         // mode saving it would overwrite the passphrase of the key still being
         // advertised.
-        let prompt = TypedPassphrase::new(b"fixture-passphrase");
+        let prompt = FakePrompt::answering(b"fixture-passphrase");
         let client = MockLpass::logged_in()
             .with_ed25519_public("1")
             // encrypted, and a different key from the advertised one
@@ -1167,13 +1476,42 @@ mod tests {
             prompt.clone(),
         )
         .await;
-        assert!(agent
-            .sign(sign_request(ED25519_PUB, b"payload", 0))
-            .await
-            .is_err());
+        assert!(
+            agent
+                .sign(sign_request(ED25519_PUB, b"payload", 0))
+                .await
+                .is_err()
+        );
         assert!(
             !prompt.was_asked(),
             "a key we will not sign with must not be unlocked"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_key_declaring_too_many_kdf_rounds_is_refused_before_any_passphrase_is_asked_for() {
+        // The round count is the vault item's to choose and the derivation
+        // blocks every other request, so the refusal has to come before the
+        // passphrase is resolved — which is also before anything is derived.
+        let prompt = FakePrompt::answering(b"fixture-passphrase");
+        let client = MockLpass::logged_in()
+            .with_field("1", "Public Key", ED25519_SLOW_KDF_PUB.as_bytes())
+            .with_field("1", "Private Key", ED25519_SLOW_KDF.as_bytes());
+        let mut agent = agent_prompting(
+            client,
+            "confirm = \"off\"\n[[keys]]\nid = \"1\"",
+            prompt.clone(),
+        )
+        .await;
+        assert!(
+            agent
+                .sign(sign_request(ED25519_SLOW_KDF_PUB, b"payload", 0))
+                .await
+                .is_err()
+        );
+        assert!(
+            !prompt.was_asked(),
+            "a key we will not derive for must not be unlocked"
         );
     }
 
@@ -1209,20 +1547,24 @@ mod tests {
 
         std::fs::write(&remembered, "[[keys]]\n").unwrap();
         let mut locked = agent(MockLpass::default());
-        assert!(locked
-            .sign(sign_request(ED25519_PUB, b"payload", 0))
-            .await
-            .is_err());
+        assert!(
+            locked
+                .sign(sign_request(ED25519_PUB, b"payload", 0))
+                .await
+                .is_err()
+        );
         assert!(
             remembered.exists(),
             "a locked vault is not a verdict on the key"
         );
 
         let mut deleted = agent(MockLpass::logged_in());
-        assert!(deleted
-            .sign(sign_request(ED25519_PUB, b"payload", 0))
-            .await
-            .is_err());
+        assert!(
+            deleted
+                .sign(sign_request(ED25519_PUB, b"payload", 0))
+                .await
+                .is_err()
+        );
         assert!(
             !remembered.exists(),
             "the next start must learn the item is gone"
@@ -1291,10 +1633,12 @@ mod tests {
         )
         .with_refresher(refresher);
 
-        assert!(agent
-            .sign(sign_request(ED25519_PUB, b"payload", 0))
-            .await
-            .is_ok());
+        assert!(
+            agent
+                .sign(sign_request(ED25519_PUB, b"payload", 0))
+                .await
+                .is_ok()
+        );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while served.current().len() != 2 {
             assert!(
@@ -1322,10 +1666,12 @@ mod tests {
         let mut agent = agent_with(client, "confirm = \"off\"\n[[keys]]\nid = \"1\"")
             .await
             .with_remembered_file(remembered.clone());
-        assert!(agent
-            .sign(sign_request(ED25519_PUB, b"payload", 0))
-            .await
-            .is_err());
+        assert!(
+            agent
+                .sign(sign_request(ED25519_PUB, b"payload", 0))
+                .await
+                .is_err()
+        );
         assert!(
             !remembered.exists(),
             "the next start must read the vault, not the file"
@@ -1358,10 +1704,12 @@ mod tests {
             b"this is not a PEM at all",
         );
         let mut agent = agent_with(client, "confirm = \"off\"\n[[keys]]\nid = \"1\"").await;
-        assert!(agent
-            .sign(sign_request(ED25519_PUB, b"payload", 0))
-            .await
-            .is_err());
+        assert!(
+            agent
+                .sign(sign_request(ED25519_PUB, b"payload", 0))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -1371,10 +1719,12 @@ mod tests {
             .with_field("1", "Private Key", ED25519_PW.as_bytes())
             .with_field("1", "Passphrase", b"not the passphrase");
         let mut agent = agent_with(client, "confirm = \"off\"\n[[keys]]\nid = \"1\"").await;
-        assert!(agent
-            .sign(sign_request(ED25519_PW_PUB, b"payload", 0))
-            .await
-            .is_err());
+        assert!(
+            agent
+                .sign(sign_request(ED25519_PW_PUB, b"payload", 0))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -1384,10 +1734,12 @@ mod tests {
             .with_field("1", "Private Key", ED25519_PW.as_bytes())
             .with_broken_field("1", "Passphrase");
         let mut agent = agent_with(client, "confirm = \"off\"\n[[keys]]\nid = \"1\"").await;
-        assert!(agent
-            .sign(sign_request(ED25519_PW_PUB, b"payload", 0))
-            .await
-            .is_err());
+        assert!(
+            agent
+                .sign(sign_request(ED25519_PW_PUB, b"payload", 0))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -1396,19 +1748,17 @@ mod tests {
             .with_field("1", "Public Key", ED25519_PW_PUB.as_bytes())
             .with_field("1", "Private Key", ED25519_PW.as_bytes());
         let mut agent = agent_with(client, "confirm = \"off\"\n[[keys]]\nid = \"1\"").await;
-        assert!(agent
-            .sign(sign_request(ED25519_PW_PUB, b"payload", 0))
-            .await
-            .is_err());
+        assert!(
+            agent
+                .sign(sign_request(ED25519_PW_PUB, b"payload", 0))
+                .await
+                .is_err()
+        );
     }
 
     /// An agent serving the passphrase-protected fixture, with whatever
     /// `Passphrase` field and config the case needs.
-    async fn pw_agent(
-        stored: Option<&[u8]>,
-        config: &str,
-        prompt: &Arc<TypedPassphrase>,
-    ) -> LpassAgent {
+    async fn pw_agent(stored: Option<&[u8]>, config: &str, prompt: &Arc<FakePrompt>) -> LpassAgent {
         let mut client = MockLpass::logged_in()
             .with_field("1", "Public Key", ED25519_PW_PUB.as_bytes())
             .with_field("1", "Private Key", ED25519_PW.as_bytes());
@@ -1424,7 +1774,7 @@ mod tests {
     async fn an_empty_passphrase_field_is_typed_instead_and_signs() {
         // The point of the feature: the passphrase lives nowhere but the
         // user's head, and the encrypted key alone sits in the vault.
-        let prompt = TypedPassphrase::new(b"fixture-passphrase");
+        let prompt = FakePrompt::answering(b"fixture-passphrase");
         let mut agent = pw_agent(None, PW_KEY, &prompt).await;
         let sig = agent
             .sign(sign_request(ED25519_PW_PUB, b"payload", 0))
@@ -1440,34 +1790,38 @@ mod tests {
 
     #[tokio::test]
     async fn a_wrongly_typed_passphrase_fails_the_signature() {
-        let prompt = TypedPassphrase::new(b"not the passphrase");
+        let prompt = FakePrompt::answering(b"not the passphrase");
         let mut agent = pw_agent(None, PW_KEY, &prompt).await;
-        assert!(agent
-            .sign(sign_request(ED25519_PW_PUB, b"payload", 0))
-            .await
-            .is_err());
+        assert!(
+            agent
+                .sign(sign_request(ED25519_PW_PUB, b"payload", 0))
+                .await
+                .is_err()
+        );
         assert!(prompt.was_asked());
     }
 
     #[tokio::test]
     async fn error_mode_refuses_without_ever_asking() {
-        let prompt = TypedPassphrase::new(b"fixture-passphrase");
+        let prompt = FakePrompt::answering(b"fixture-passphrase");
         let mut agent = pw_agent(
             None,
             "confirm = \"off\"\npassphrase_fallback = \"error\"\n[[keys]]\nid = \"1\"",
             &prompt,
         )
         .await;
-        assert!(agent
-            .sign(sign_request(ED25519_PW_PUB, b"payload", 0))
-            .await
-            .is_err());
+        assert!(
+            agent
+                .sign(sign_request(ED25519_PW_PUB, b"payload", 0))
+                .await
+                .is_err()
+        );
         assert!(!prompt.was_asked(), "error mode must not prompt");
     }
 
     #[tokio::test]
     async fn a_per_key_fallback_overrides_the_global_one() {
-        let prompt = TypedPassphrase::new(b"fixture-passphrase");
+        let prompt = FakePrompt::answering(b"fixture-passphrase");
         let mut agent = pw_agent(
             None,
             "confirm = \"off\"\npassphrase_fallback = \"prompt\"\n\
@@ -1475,10 +1829,12 @@ mod tests {
             &prompt,
         )
         .await;
-        assert!(agent
-            .sign(sign_request(ED25519_PW_PUB, b"payload", 0))
-            .await
-            .is_err());
+        assert!(
+            agent
+                .sign(sign_request(ED25519_PW_PUB, b"payload", 0))
+                .await
+                .is_err()
+        );
         assert!(!prompt.was_asked());
     }
 
@@ -1486,12 +1842,14 @@ mod tests {
     async fn a_populated_field_wins_over_the_prompt() {
         // The vault field is authoritative: a populated one is used, and
         // nothing is asked.
-        let prompt = TypedPassphrase::new(b"would be wrong");
+        let prompt = FakePrompt::answering(b"would be wrong");
         let mut agent = pw_agent(Some(b"fixture-passphrase"), PW_KEY, &prompt).await;
-        assert!(agent
-            .sign(sign_request(ED25519_PW_PUB, b"payload", 0))
-            .await
-            .is_ok());
+        assert!(
+            agent
+                .sign(sign_request(ED25519_PW_PUB, b"payload", 0))
+                .await
+                .is_ok()
+        );
         assert!(!prompt.was_asked(), "the vault answered; nothing to ask");
     }
 
@@ -1499,12 +1857,14 @@ mod tests {
     async fn a_wrong_field_fails_rather_than_falling_through_to_the_prompt() {
         // Fallback happens on absence, never on failure. Otherwise anything
         // able to draw a prompt could override a passphrase the vault pins.
-        let prompt = TypedPassphrase::new(b"fixture-passphrase");
+        let prompt = FakePrompt::answering(b"fixture-passphrase");
         let mut agent = pw_agent(Some(b"wrong but present"), PW_KEY, &prompt).await;
-        assert!(agent
-            .sign(sign_request(ED25519_PW_PUB, b"payload", 0))
-            .await
-            .is_err());
+        assert!(
+            agent
+                .sign(sign_request(ED25519_PW_PUB, b"payload", 0))
+                .await
+                .is_err()
+        );
         assert!(
             !prompt.was_asked(),
             "a wrong vault passphrase must not open a prompt"
@@ -1728,7 +2088,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_unencrypted_key_resolves_no_passphrase_at_all() {
-        let prompt = TypedPassphrase::new(b"never needed");
+        let prompt = FakePrompt::answering(b"never needed");
         let client = Arc::new(MockLpass::logged_in().with_ed25519("1"));
         let mut agent = agent_over(
             client.clone(),
@@ -1737,10 +2097,12 @@ mod tests {
             prompt.clone(),
         )
         .await;
-        assert!(agent
-            .sign(sign_request(ED25519_PUB, b"payload", 0))
-            .await
-            .is_ok());
+        assert!(
+            agent
+                .sign(sign_request(ED25519_PUB, b"payload", 0))
+                .await
+                .is_ok()
+        );
         assert!(!prompt.was_asked());
         assert!(
             client
@@ -1755,9 +2117,10 @@ mod tests {
 
     #[tokio::test]
     async fn refusals_are_protocol_answers_not_errors() {
-        // Anything ssh-agent-lib would log at ERROR must instead come back
-        // as an Ok(Response::Failure): identical on the wire, silent in the
-        // log. Extension probes arrive on every OpenSSH connection.
+        // A refusal must come back as an Ok(Response::Failure) rather than
+        // the Err the trait's own dispatcher returns: identical on the wire,
+        // and not a fault. Extension probes arrive on every OpenSSH
+        // connection.
         use ssh_agent_lib::proto::{AddIdentity, Extension, PrivateCredential, RemoveIdentity};
 
         let client = MockLpass::logged_in().with_ed25519_public("1");
@@ -1785,14 +2148,14 @@ mod tests {
         ];
         for request in refused {
             let response = agent.handle(request).await.unwrap();
-            assert!(matches!(response, Response::Failure), "{response:?}");
+            assert_matches!(response, Response::Failure, "{response:?}");
         }
 
         // and the two operations we do serve still answer normally
-        assert!(matches!(
+        assert_matches!(
             agent.handle(Request::RequestIdentities).await.unwrap(),
             Response::IdentitiesAnswer(_)
-        ));
+        );
     }
 
     /// A binding as OpenSSH sends it: the host signs the session id with
@@ -1853,14 +2216,14 @@ mod tests {
             .handle(certificate_bind(&host, b"cert-session", true))
             .await
             .unwrap();
-        assert!(matches!(response, Response::Success), "{response:?}");
-        assert_eq!(agent.bindings.len(), 1);
-        assert_eq!(agent.bindings[0].session_id, b"cert-session");
-        assert!(agent.bindings[0].is_forwarding);
+        assert_matches!(response, Response::Success, "{response:?}");
+        assert_eq!(agent.bindings.chain().len(), 1);
+        assert_eq!(agent.bindings.chain()[0].session_id, b"cert-session");
+        assert!(agent.bindings.chain()[0].is_forwarding);
         // named by the key inside the certificate, which is what known_hosts
         // could record and what the fingerprint of a plain host would be
         assert_eq!(
-            agent.bindings[0].host_fingerprint,
+            agent.bindings.chain()[0].host_fingerprint,
             host.public_key()
                 .fingerprint(ssh_key::HashAlg::Sha256)
                 .to_string()
@@ -1917,18 +2280,148 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_request_logging_in_as_a_name_longer_than_any_account_is_refused() {
+        let confirmer = Arc::new(RecordingConfirmer::default());
+        let mut agent = agent_recording(confirmer.clone()).await;
+        let host = PrivateKey::from_openssh(ED25519).unwrap();
+        agent
+            .handle(session_bind(&host, b"session-one", false))
+            .await
+            .unwrap();
+        let sign_as = |user: &[u8]| {
+            Request::SignRequest(sign_request(
+                ED25519_PUB,
+                &userauth_as(user, b"session-one", ED25519_PUB, None),
+                0,
+            ))
+        };
+
+        assert_matches!(
+            agent.handle(sign_as(&[b'a'; 1025])).await.unwrap(),
+            Response::Failure
+        );
+        assert!(
+            confirmer.0.lock().unwrap().is_empty(),
+            "refused before anyone is asked"
+        );
+        // the longest allowed is still signed
+        assert_matches!(
+            agent.handle(sign_as(&[b'a'; 1024])).await.unwrap(),
+            Response::SignResponse(_)
+        );
+    }
+
+    /// What `ssh-keygen -Y sign` asks an agent to sign, under `namespace`.
+    fn sshsig(namespace: &[u8]) -> Vec<u8> {
+        let string = |value: &[u8]| {
+            let mut out = u32::try_from(value.len()).unwrap().to_be_bytes().to_vec();
+            out.extend_from_slice(value);
+            out
+        };
+        let mut data = b"SSHSIG".to_vec();
+        data.extend(string(namespace));
+        data.extend(string(b""));
+        data.extend(string(b"sha512"));
+        data.extend(string(&[7; 64]));
+        data
+    }
+
+    #[tokio::test]
+    async fn a_signature_that_is_no_login_is_asked_for_as_what_it_is() {
+        let confirmer = Arc::new(RecordingConfirmer::default());
+        let mut agent = agent_recording(confirmer.clone()).await;
+        let sign = |data: &[u8]| Request::SignRequest(sign_request(ED25519_PUB, data, 0));
+
+        assert_matches!(
+            agent.handle(sign(&sshsig(b"git"))).await.unwrap(),
+            Response::SignResponse(_)
+        );
+        // a namespace longer than any application's is refused unasked
+        assert_matches!(
+            agent.handle(sign(&sshsig(&[b'n'; 1025]))).await.unwrap(),
+            Response::Failure
+        );
+        // and anything else is signed as before, said to name no destination
+        assert_matches!(
+            agent.handle(sign(b"anything")).await.unwrap(),
+            Response::SignResponse(_)
+        );
+
+        // a key that is not confirmed shows and remembers no namespace, so
+        // the length of one is nothing to refuse it over
+        let unconfirmed = MockLpass::logged_in().with_ed25519("1");
+        let mut unasked = agent_with(unconfirmed, "confirm = \"off\"\n[[keys]]\nid = \"1\"").await;
+        assert_matches!(
+            unasked.handle(sign(&sshsig(&[b'n'; 1025]))).await.unwrap(),
+            Response::SignResponse(_)
+        );
+
+        let prompts = confirmer.0.lock().unwrap();
+        assert_eq!(prompts.len(), 2);
+        assert!(
+            prompts[0].starts_with("Sign data for \"git\"?\n"),
+            "{}",
+            prompts[0]
+        );
+        assert!(
+            prompts[1].starts_with("Allow an SSH signature?\n\nKey: "),
+            "{}",
+            prompts[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_prompt_says_a_yes_is_remembered_only_when_it_will_be() {
+        let said = "Allow is remembered until the vault locks.";
+        let known = Some(PeerInfo {
+            pid: Some(std::process::id().cast_signed()),
+            uid: 501,
+        });
+        let remembering = || {
+            Arc::new(Approvals::new(
+                true,
+                Arc::new(crate::approvals::LockEpoch::default()),
+            ))
+        };
+        let sign = || Request::SignRequest(sign_request(ED25519_PUB, b"anything", 0));
+
+        // remembering on, and a requester that can be told from another
+        let confirmer = Arc::new(RecordingConfirmer::default());
+        let mut agent = agent_recording(confirmer.clone())
+            .await
+            .with_approvals(remembering())
+            .with_peer(known);
+        agent.handle(sign()).await.unwrap();
+        assert!(confirmer.0.lock().unwrap()[0].contains(said));
+
+        // remembering on, but nothing to tell this requester by
+        let confirmer = Arc::new(RecordingConfirmer::default());
+        let mut agent = agent_recording(confirmer.clone())
+            .await
+            .with_approvals(remembering());
+        agent.handle(sign()).await.unwrap();
+        assert!(!confirmer.0.lock().unwrap()[0].contains(said));
+
+        // remembering off
+        let confirmer = Arc::new(RecordingConfirmer::default());
+        let mut agent = agent_recording(confirmer.clone()).await.with_peer(known);
+        agent.handle(sign()).await.unwrap();
+        assert!(!confirmer.0.lock().unwrap()[0].contains(said));
+    }
+
+    #[tokio::test]
     async fn a_verified_binding_tells_the_prompt_which_host_asked() {
         let confirmer = Arc::new(RecordingConfirmer::default());
         let mut agent = agent_recording(confirmer.clone()).await;
         let host = PrivateKey::from_openssh(ED25519).unwrap();
 
-        assert!(matches!(
+        assert_matches!(
             agent
                 .handle(session_bind(&host, b"session-one", false))
                 .await
                 .unwrap(),
             Response::Success
-        ));
+        );
         agent
             .handle(Request::SignRequest(sign_request(
                 ED25519_PUB,
@@ -1947,6 +2440,8 @@ mod tests {
         assert!(prompts[0].contains(&host_fp), "{}", prompts[0]);
         // not forwarded: no warning
         assert!(!prompts[0].contains("WARNING"), "{}", prompts[0]);
+        // and which account there, from what is being signed
+        assert!(prompts[0].contains(" as user?\n"), "{}", prompts[0]);
     }
 
     #[tokio::test]
@@ -1992,6 +2487,110 @@ mod tests {
             prompts[0]
         );
         assert!(prompts[0].contains("WARNING"), "{}", prompts[0]);
+        // a request that names no server leaves the last hop a claim
+        assert!(
+            prompts[0].contains("UNVERIFIED DESTINATION"),
+            "{}",
+            prompts[0]
+        );
+        assert!(
+            prompts[0].contains(" (unverified)\n\nDetails"),
+            "{}",
+            prompts[0]
+        );
+    }
+
+    /// How many times two identical requests for an unverified destination
+    /// prompt, with remembering on.
+    async fn prompts_for_an_unverified_destination_asked_twice(remember_unverified: bool) -> usize {
+        let confirmer = Arc::new(RecordingConfirmer::default());
+        let epoch = Arc::new(crate::approvals::LockEpoch::default());
+        let mut agent = agent_recording(confirmer.clone())
+            .await
+            .with_approvals(Arc::new(
+                Approvals::new(true, epoch).remembering_unverified(remember_unverified),
+            ))
+            .with_peer(Some(PeerInfo {
+                pid: Some(std::process::id().cast_signed()),
+                uid: 501,
+            }));
+        let first = PrivateKey::from_openssh(ED25519).unwrap();
+        let second = PrivateKey::from_openssh(ED25519_PW)
+            .unwrap()
+            .decrypt("fixture-passphrase")
+            .unwrap();
+        agent
+            .handle(session_bind(&first, b"hop-one", true))
+            .await
+            .unwrap();
+        agent
+            .handle(session_bind(&second, b"hop-two", false))
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            // signed both times: a failed signature is never remembered, and
+            // would make the count say nothing about the policy
+            assert_matches!(
+                agent
+                    .handle(Request::SignRequest(sign_request(
+                        ED25519_PUB,
+                        &userauth(b"hop-two", ED25519_PUB),
+                        0,
+                    )))
+                    .await
+                    .unwrap(),
+                Response::SignResponse(_)
+            );
+        }
+        confirmer.0.lock().unwrap().len()
+    }
+
+    #[tokio::test]
+    async fn an_approval_for_an_unverified_destination_is_not_remembered() {
+        assert_eq!(
+            prompts_for_an_unverified_destination_asked_twice(false).await,
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn an_approval_for_an_unverified_destination_is_remembered_when_configured() {
+        assert_eq!(
+            prompts_for_an_unverified_destination_asked_twice(true).await,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_forwarded_request_naming_its_server_is_not_marked_unverified() {
+        let confirmer = Arc::new(RecordingConfirmer::default());
+        let mut agent = agent_recording(confirmer.clone()).await;
+        let first = PrivateKey::from_openssh(ED25519).unwrap();
+        let second = PrivateKey::from_openssh(ED25519_PW)
+            .unwrap()
+            .decrypt("fixture-passphrase")
+            .unwrap();
+        agent
+            .handle(session_bind(&first, b"hop-one", true))
+            .await
+            .unwrap();
+        agent
+            .handle(session_bind(&second, b"hop-two", false))
+            .await
+            .unwrap();
+        agent
+            .handle(Request::SignRequest(sign_request(
+                ED25519_PUB,
+                &userauth_to(b"hop-two", ED25519_PUB, Some(&second)),
+                0,
+            )))
+            .await
+            .unwrap();
+
+        let prompts = confirmer.0.lock().unwrap();
+        assert!(prompts[0].contains("WARNING"), "{}", prompts[0]);
+        assert!(!prompts[0].contains("UNVERIFIED"), "{}", prompts[0]);
+        assert!(!prompts[0].contains("(unverified)"), "{}", prompts[0]);
     }
 
     #[tokio::test]
@@ -2003,28 +2602,28 @@ mod tests {
         // the same hop repeated adds nothing; the same host under a new
         // session is a new connection to it, and is a hop of its own
         for session in [&b"same-host"[..], b"same-host", b"same-host-again"] {
-            assert!(matches!(
+            assert_matches!(
                 agent
                     .handle(session_bind(&host, session, true))
                     .await
                     .unwrap(),
                 Response::Success
-            ));
+            );
         }
-        assert_eq!(agent.bindings.len(), 2);
-        assert_eq!(agent.bindings[0].session_id, b"same-host");
-        assert_eq!(agent.bindings[1].session_id, b"same-host-again");
+        assert_eq!(agent.bindings.chain().len(), 2);
+        assert_eq!(agent.bindings.chain()[0].session_id, b"same-host");
+        assert_eq!(agent.bindings.chain()[1].session_id, b"same-host-again");
 
         // a session already bound cannot be claimed by another host key
         let other = PrivateKey::random(&mut rand_core::OsRng, ssh_key::Algorithm::Ed25519).unwrap();
-        assert!(matches!(
+        assert_matches!(
             agent
                 .handle(session_bind(&other, b"same-host", true))
                 .await
                 .unwrap(),
             Response::Failure
-        ));
-        assert_eq!(agent.bindings.len(), 2);
+        );
+        assert_eq!(agent.bindings.chain().len(), 2);
 
         // distinct forwarding hops accumulate only up to our own cap
         for hop in 0..MAX_SESSION_BINDINGS + 4 {
@@ -2035,7 +2634,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        assert_eq!(agent.bindings.len(), MAX_SESSION_BINDINGS);
+        assert_eq!(agent.bindings.chain().len(), MAX_SESSION_BINDINGS);
     }
 
     #[tokio::test]
@@ -2059,16 +2658,19 @@ mod tests {
         let another =
             PrivateKey::random(&mut rand_core::OsRng, ssh_key::Algorithm::Ed25519).unwrap();
         for (key, session) in [(&another, &b"later"[..]), (&first, b"hop-one")] {
-            assert!(matches!(
+            assert_matches!(
                 agent
                     .handle(session_bind(key, session, false))
                     .await
                     .unwrap(),
                 Response::Failure
-            ));
+            );
         }
-        assert_eq!(agent.bindings.len(), 2);
-        assert_eq!(agent.bindings.last().unwrap().session_id, b"the-end");
+        assert_eq!(agent.bindings.chain().len(), 2);
+        assert_eq!(
+            agent.bindings.chain().last().unwrap().session_id,
+            b"the-end"
+        );
     }
 
     #[tokio::test]
@@ -2093,18 +2695,168 @@ mod tests {
             })
             .unwrap(),
         );
-        assert!(matches!(
-            agent.handle(forged).await.unwrap(),
-            Response::Failure
-        ));
+        assert_matches!(agent.handle(forged).await.unwrap(), Response::Failure);
+        assert!(agent.bindings.chain().is_empty());
 
-        agent
-            .handle(Request::SignRequest(sign_request(ED25519_PUB, b"x", 0)))
+        // The binding said the connection is forwarded, and that much is
+        // `ssh`'s word rather than the host's: with no host to show, nothing
+        // is signed and nobody is asked.
+        for data in [&b"x"[..], &userauth(b"session", ED25519_PUB)[..]] {
+            let response = agent
+                .handle(Request::SignRequest(sign_request(ED25519_PUB, data, 0)))
+                .await
+                .unwrap();
+            assert_matches!(response, Response::Failure);
+        }
+        assert!(confirmer.0.lock().unwrap().is_empty());
+
+        // Nor can the far side bind the connection itself afterwards, to a
+        // host of its choosing that would then read as a direct login.
+        let response = agent
+            .handle(session_bind(&impostor, b"its-own", false))
             .await
             .unwrap();
+        assert_matches!(response, Response::Failure);
+        assert!(agent.bindings.chain().is_empty());
+        let response = agent
+            .handle(Request::SignRequest(sign_request(
+                ED25519_PUB,
+                &userauth(b"its-own", ED25519_PUB),
+                0,
+            )))
+            .await
+            .unwrap();
+        assert_matches!(response, Response::Failure);
+    }
+
+    /// A binding for `host`'s key and `session` that does not verify: the
+    /// signature is over something else.
+    fn unverifiable_bind(host: &PrivateKey, is_forwarding: bool) -> Request {
+        use signature::Signer as _;
+        Request::Extension(
+            Extension::new_message(SessionBind {
+                host_key: host.public_key().key_data().clone(),
+                session_id: b"session".to_vec(),
+                signature: host.try_sign(b"another session").unwrap(),
+                is_forwarding,
+            })
+            .unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_refused_binding_that_was_not_forwarding_signs_unbound_and_is_never_remembered() {
+        // `ssh` logging in to a host whose key cannot be checked here: only
+        // `ssh` is on this connection, so it is served — as an unbound one,
+        // naming no host, and with nothing remembered for a host nobody named.
+        let confirmer = Arc::new(RecordingConfirmer::default());
+        let mut agent = agent_over(
+            Arc::new(MockLpass::logged_in().with_ed25519("1")),
+            "[[keys]]\nid = \"1\"",
+            confirmer.clone(),
+            Arc::new(NoPrompt),
+        )
+        .await
+        .with_approvals(Arc::new(Approvals::new(
+            true,
+            Arc::new(crate::approvals::LockEpoch::default()),
+        )))
+        .with_peer(Some(PeerInfo {
+            pid: Some(std::process::id().cast_signed()),
+            uid: 501,
+        }));
+        let host = PrivateKey::from_openssh(ED25519).unwrap();
+        let response = agent.handle(unverifiable_bind(&host, false)).await.unwrap();
+        assert_matches!(response, Response::Failure);
+
+        for _ in 0..2 {
+            let response = agent
+                .handle(Request::SignRequest(sign_request(
+                    ED25519_PUB,
+                    &userauth(b"session", ED25519_PUB),
+                    0,
+                )))
+                .await
+                .unwrap();
+            assert_matches!(response, Response::SignResponse(_));
+        }
+        // asked both times, and told why no host is named
+        let prompts = confirmer.0.lock().unwrap().clone();
+        assert_eq!(prompts.len(), 2);
+        for prompt in &prompts {
+            assert!(
+                prompt.contains(
+                    "\nDestination: unknown — the host the client named could not be checked here\n"
+                ),
+                "{prompt}"
+            );
+            assert!(
+                !prompt.contains("\nAllow is remembered until the vault locks."),
+                "{prompt}"
+            );
+        }
+
+        // and it stays unbound: nothing binds after a refusal
+        let response = agent
+            .handle(session_bind(&host, b"later", false))
+            .await
+            .unwrap();
+        assert_matches!(response, Response::Failure);
+        assert!(agent.bindings.chain().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_binding_refused_after_one_was_accepted_leaves_the_connection_as_it_was() {
+        let confirmer = Arc::new(RecordingConfirmer::default());
+        let mut agent = agent_recording(confirmer.clone()).await;
+        let host = PrivateKey::from_openssh(ED25519).unwrap();
+        agent
+            .handle(session_bind(&host, b"bound", true))
+            .await
+            .unwrap();
+        let response = agent.handle(unverifiable_bind(&host, true)).await.unwrap();
+        assert_matches!(response, Response::Failure);
+
+        // still bound where it was, and still signing for that session
+        assert_eq!(agent.bindings.chain().len(), 1);
+        let response = agent
+            .handle(Request::SignRequest(sign_request(
+                ED25519_PUB,
+                &userauth(b"bound", ED25519_PUB),
+                0,
+            )))
+            .await
+            .unwrap();
+        assert_matches!(response, Response::SignResponse(_));
         let prompts = confirmer.0.lock().unwrap();
-        assert!(!prompts[0].contains("SSH session:"), "{}", prompts[0]);
-        assert!(!prompts[0].contains("WARNING"), "{}", prompts[0]);
+        assert!(prompts[0].contains("WARNING"), "{}", prompts[0]);
+    }
+
+    #[tokio::test]
+    async fn a_host_certificate_that_never_expires_binds() {
+        // What `ssh-keygen -s ca -h` issues unless told otherwise, and so what
+        // most hosts with a certificate present.
+        use signature::Signer as _;
+        use ssh_agent_lib::ssh_encoding::base64::{Base64, Encoding as _};
+        let confirmer = Arc::new(RecordingConfirmer::default());
+        let mut agent = agent_recording(confirmer).await;
+        let host = PrivateKey::from_openssh(ED25519).unwrap();
+        let certificate = Base64::decode_vec(ED25519_HOST_CERT.split(' ').nth(1).unwrap()).unwrap();
+        let signature = Vec::<u8>::try_from(host.try_sign(b"session").unwrap()).unwrap();
+
+        let response = agent
+            .handle(Request::Extension(Extension {
+                name: SessionBind::NAME.into(),
+                details: bind_payload(&certificate, &signature, b"").into(),
+            }))
+            .await
+            .unwrap();
+        assert_matches!(response, Response::Success, "{response:?}");
+        assert!(agent.bindings.chain()[0].is_forwarding);
+        assert_eq!(
+            agent.bindings.chain()[0].host_fingerprint,
+            "SHA256:0WfFJFesqXKxE3C4SGTzZ/+mb3AzYvhjoxgKemT4FQw"
+        );
     }
 
     /// `string host_key, string session_id, string signature, byte flag`,
@@ -2125,7 +2877,6 @@ mod tests {
         use signature::Signer as _;
         use ssh_agent_lib::ssh_encoding::Encode as _;
         let confirmer = Arc::new(RecordingConfirmer::default());
-        let mut agent = agent_recording(confirmer).await;
         let host = PrivateKey::from_openssh(ED25519).unwrap();
         let key = host.public_key().to_bytes().unwrap();
         let signature = Vec::<u8>::try_from(host.try_sign(b"session").unwrap()).unwrap();
@@ -2159,7 +2910,9 @@ mod tests {
                 bind_payload(&key, &[&signature[..], b"!"].concat(), b""),
             ),
         ];
+        // a connection apiece: the first refusal is the last thing one binds
         for (case, details) in malformed {
+            let mut agent = agent_recording(confirmer.clone()).await;
             let response = agent
                 .handle(Request::Extension(Extension {
                     name: SessionBind::NAME.into(),
@@ -2171,10 +2924,17 @@ mod tests {
                 matches!(response, Response::Failure),
                 "{case}: {response:?}"
             );
+            assert!(agent.bindings.chain().is_empty(), "{case}");
+            // every one of them claimed a forwarded connection, or was too
+            // malformed to claim anything
+            assert!(
+                matches!(agent.bindings.refused(), Some(RefusedBinding::Forwarded)),
+                "{case}"
+            );
         }
-        assert!(agent.bindings.is_empty());
 
         // and the well-formed version of the same bytes binds
+        let mut agent = agent_recording(confirmer).await;
         let response = agent
             .handle(Request::Extension(Extension {
                 name: SessionBind::NAME.into(),
@@ -2182,7 +2942,7 @@ mod tests {
             }))
             .await
             .unwrap();
-        assert!(matches!(response, Response::Success), "{response:?}");
+        assert_matches!(response, Response::Success, "{response:?}");
     }
 
     #[tokio::test]
@@ -2205,7 +2965,7 @@ mod tests {
                 .handle(Request::SignRequest(sign_request(ED25519_PUB, &data, 0)))
                 .await
                 .unwrap();
-            assert!(matches!(response, Response::Failure));
+            assert_matches!(response, Response::Failure);
         }
         assert!(confirmer.0.lock().unwrap().is_empty(), "nothing was asked");
 
@@ -2218,7 +2978,7 @@ mod tests {
             )))
             .await
             .unwrap();
-        assert!(matches!(response, Response::SignResponse(_)));
+        assert_matches!(response, Response::SignResponse(_));
 
         // the host-bound form names the server: the bound host is signed for,
         // a host in the middle naming the one beyond it is not
@@ -2234,7 +2994,7 @@ mod tests {
             )))
             .await
             .unwrap();
-        assert!(matches!(response, Response::SignResponse(_)));
+        assert_matches!(response, Response::SignResponse(_));
         let response = agent
             .handle(Request::SignRequest(sign_request(
                 ED25519_PUB,
@@ -2243,14 +3003,14 @@ mod tests {
             )))
             .await
             .unwrap();
-        assert!(matches!(response, Response::Failure));
+        assert_matches!(response, Response::Failure);
 
         // a session id longer than any key exchange produces is refused
         let response = agent
             .handle(session_bind(&host, &[7u8; MAX_SESSION_ID_BYTES + 1], false))
             .await
             .unwrap();
-        assert!(matches!(response, Response::Failure));
+        assert_matches!(response, Response::Failure);
 
         // as is a host key larger than any host sends, before it is parsed
         let response = agent
@@ -2260,7 +3020,7 @@ mod tests {
             }))
             .await
             .unwrap();
-        assert!(matches!(response, Response::Failure));
+        assert_matches!(response, Response::Failure);
 
         // an unbound connection is under no such rule
         let mut plain = agent_recording(confirmer.clone()).await;
@@ -2268,7 +3028,7 @@ mod tests {
             .handle(Request::SignRequest(sign_request(ED25519_PUB, b"x", 0)))
             .await
             .unwrap();
-        assert!(matches!(response, Response::SignResponse(_)));
+        assert_matches!(response, Response::SignResponse(_));
     }
 
     #[tokio::test]
@@ -2290,7 +3050,7 @@ mod tests {
             .await
             .unwrap();
         let prompts = confirmer.0.lock().unwrap();
-        assert!(!prompts[0].contains("SSH session:"), "{}", prompts[0]);
+        assert!(!prompts[0].contains("Sign in to"), "{}", prompts[0]);
     }
 
     #[tokio::test]
@@ -2307,7 +3067,7 @@ mod tests {
             .handle(Request::SignRequest(sign_request(ED25519_PUB, b"x", 0)))
             .await
             .unwrap();
-        assert!(matches!(response, Response::Failure));
+        assert_matches!(response, Response::Failure);
     }
 
     #[tokio::test]
@@ -2318,7 +3078,7 @@ mod tests {
             .handle(Request::SignRequest(sign_request(ED25519_PUB, b"x", 0)))
             .await
             .unwrap();
-        assert!(matches!(response, Response::SignResponse(_)));
+        assert_matches!(response, Response::SignResponse(_));
     }
 
     #[tokio::test]
@@ -2328,21 +3088,25 @@ mod tests {
         let mut agent = agent_with(client, "confirm = \"off\"\n[[keys]]\nid = \"1\"").await;
 
         let private = PrivateKey::from_openssh(ED25519).unwrap();
-        assert!(agent
-            .add_identity(AddIdentity {
-                credential: PrivateCredential::Key {
-                    privkey: private.key_data().clone(),
-                    comment: "x".into()
-                },
-            })
-            .await
-            .is_err());
-        assert!(agent
-            .remove_identity(RemoveIdentity {
-                credential: private.public_key().key_data().clone().into(),
-            })
-            .await
-            .is_err());
+        assert!(
+            agent
+                .add_identity(AddIdentity {
+                    credential: PrivateCredential::Key {
+                        privkey: private.key_data().clone(),
+                        comment: "x".into()
+                    },
+                })
+                .await
+                .is_err()
+        );
+        assert!(
+            agent
+                .remove_identity(RemoveIdentity {
+                    credential: private.public_key().key_data().clone().into(),
+                })
+                .await
+                .is_err()
+        );
         assert!(agent.lock("secret".into()).await.is_err());
     }
 }

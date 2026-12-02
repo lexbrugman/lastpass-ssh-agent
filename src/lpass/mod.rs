@@ -57,9 +57,7 @@ pub fn plaintext_key_path(var: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> O
 ///
 /// Without the master password `lpass` cannot tell a locked vault from no
 /// login — it reports "not logged in" for both — so a call that may not feed
-/// the password tells them apart by whether this file is there. Looked for
-/// under `data_file`'s rule, so a path variable set but empty means the usual
-/// place here, where `lpass` itself would look nowhere usable.
+/// the password tells them apart by whether this file is there.
 pub fn session_path(var: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
     data_file(var, "session_uid")
 }
@@ -167,9 +165,8 @@ pub async fn discover_ssh_key_items(
 
     // `lpass ls` does not carry the note type, so telling an SSH Key from a
     // credit card costs one `lpass` call per item — which on a large vault is
-    // most of a minute before the socket is even bound. Said up front so the
-    // wait is explained while it is happening rather than afterwards, and so
-    // the way out of it is on screen next to the reason for it.
+    // most of a minute before the socket is even bound. Said before the wait
+    // rather than after it, with the way out of it.
     tracing::info!(
         items = candidates.len(),
         "probing vault items for SSH Key notes, one lpass call each — pin [[keys]] in the \
@@ -216,55 +213,6 @@ pub async fn discover_ssh_key_items(
     Ok(found)
 }
 
-/// End the `lpass` agent process a shell may have left holding the vault's
-/// derived key, so that the next call has to be given the master password.
-///
-/// Only `store-master-password` wants this: it is the one way to learn whether
-/// a candidate password opens the vault, because `lpass` reads that agent
-/// before it reads stdin. The running agent never does it — a vault the user
-/// opened themselves is theirs to leave open.
-///
-/// `true` once no such process is holding a key, whether one was ended or none
-/// was running.
-///
-/// Identified by command line rather than by name: the agent rewrites its argv
-/// to `lpass [agent]`, and on macOS the rewritten title runs into the
-/// environment that followed it, so only the prefix is dependable.
-///
-/// Excluded from coverage, and deliberately: exercising the path that actually
-/// matches something would mean killing a process, and the only pattern worth
-/// testing is the real one — which on a developer's own machine is their live
-/// vault session.
-#[cfg_attr(coverage_nightly, coverage(off))]
-pub async fn drop_shell_unlock() -> bool {
-    // `pkill` rather than walking the process table ourselves: finding a
-    // process by command line is /proc on Linux and sysctl on macOS, which is
-    // exactly the per-platform logic this design keeps out of the way for
-    // something the system already exposes as one command.
-    let killed = tokio::process::Command::new("pkill")
-        .arg("-f")
-        .arg(r"^lpass \[a")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .status()
-        .await;
-    // pkill's codes: 0 signalled something, 1 matched nothing, and 2 or 3 are
-    // its own failures. Only the first two mean no key is held now.
-    match killed.as_ref().map(std::process::ExitStatus::code) {
-        Ok(Some(0)) => {
-            tracing::info!("the shell's LastPass agent has been ended, so the vault is locked");
-            true
-        }
-        Ok(Some(1)) => true,
-        other => {
-            tracing::warn!("could not end the shell's LastPass agent ({other:?})");
-            false
-        }
-    }
-}
-
 /// Whether `text` is an item id as lpass prints them: decimal digits, at
 /// least one. Also what keeps an id from reading as an option when it is
 /// passed to lpass as an argument, so every id from outside — the config,
@@ -299,6 +247,7 @@ fn is_executable(path: &Path) -> bool {
 mod discovery_tests {
     use super::mock::MockLpass;
     use super::*;
+    use std::assert_matches;
 
     type Vars<'a> = &'a [(&'a str, &'a str)];
 
@@ -440,12 +389,13 @@ mod discovery_tests {
         let ids: Vec<_> = found.iter().map(|i| i.id.as_str()).collect();
         assert_eq!(ids, ["4", "6"]);
         // items whose names don't match must never be probed at all
-        assert!(mock
-            .fetch_log
-            .lock()
-            .unwrap()
-            .iter()
-            .all(|(id, _, _)| id == "3" || id == "4" || id == "6"));
+        assert!(
+            mock.fetch_log
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(id, _, _)| id == "3" || id == "4" || id == "6")
+        );
     }
 
     #[tokio::test]
@@ -454,12 +404,13 @@ mod discovery_tests {
         discover_ssh_key_items(mock.clone(), None, Access::Asking)
             .await
             .unwrap();
-        assert!(mock
-            .fetch_log
-            .lock()
-            .unwrap()
-            .iter()
-            .all(|(_, field, _)| field == "NoteType"));
+        assert!(
+            mock.fetch_log
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(_, field, _)| field == "NoteType")
+        );
     }
 
     #[tokio::test]
@@ -503,18 +454,20 @@ mod discovery_tests {
                 name: "Other".into(),
             },
         ];
-        assert!(discover_ssh_key_items(Arc::new(mock), None, Access::Asking)
-            .await
-            .is_err());
+        assert!(
+            discover_ssh_key_items(Arc::new(mock), None, Access::Asking)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
     async fn discovery_requires_login() {
         let mock = Arc::new(MockLpass::default());
-        assert!(matches!(
+        assert_matches!(
             discover_ssh_key_items(mock, None, Access::Asking).await,
             Err(LpassError::NotLoggedIn)
-        ));
+        );
     }
 
     #[test]
@@ -556,156 +509,6 @@ mod discovery_tests {
     }
 }
 
-/// In-memory fake vault for tests.
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
-pub mod mock {
-    use std::collections::HashMap;
-    use std::sync::Mutex;
-
-    use super::*;
-
-    #[derive(Default)]
-    pub struct MockLpass {
-        pub logged_in: bool,
-        /// (item id, field name) -> value. Items appear by having fields.
-        pub fields: HashMap<(String, String), Vec<u8>>,
-        pub items: Vec<ItemSummary>,
-        /// Item ids that fail with a generic lpass error on any access.
-        pub broken_items: Vec<String>,
-        /// (item id, field) pairs that fail on access.
-        pub broken_fields: Vec<(String, String)>,
-        /// (item id, field) pairs that report the vault as shut.
-        pub logged_out_fields: Vec<(String, String)>,
-        /// (item id, field) pairs that report the vault as locked to a call
-        /// that may not ask, and answer one that may — a vault that is shut,
-        /// and opens for the master password.
-        pub locked_fields: Vec<(String, String)>,
-        /// (item id, field) pairs the item simply does not have.
-        pub absent_fields: Vec<(String, String)>,
-        /// Every (item, field, access) fetched, for assertions on what was
-        /// touched, and how.
-        pub fetch_log: Mutex<Vec<(String, String, Access)>>,
-    }
-
-    impl MockLpass {
-        pub fn logged_in() -> Self {
-            Self {
-                logged_in: true,
-                ..Self::default()
-            }
-        }
-
-        pub fn with_field(mut self, item: &str, field: &str, value: &[u8]) -> Self {
-            self.fields
-                .insert((item.into(), field.into()), value.to_vec());
-            self
-        }
-
-        /// An SSH Key item holding the ed25519 fixture, both halves.
-        pub fn with_ed25519(self, item: &str) -> Self {
-            use crate::testutil::fixtures::{ED25519, ED25519_PUB};
-            self.with_field(item, "Public Key", ED25519_PUB.as_bytes())
-                .with_field(item, "Private Key", ED25519.as_bytes())
-        }
-
-        /// An SSH Key item holding only the ed25519 fixture's public half —
-        /// enough to be served, not to sign.
-        pub fn with_ed25519_public(self, item: &str) -> Self {
-            self.with_field(
-                item,
-                "Public Key",
-                crate::testutil::fixtures::ED25519_PUB.as_bytes(),
-            )
-        }
-
-        pub fn with_broken_item(mut self, item: &str) -> Self {
-            self.broken_items.push(item.into());
-            self
-        }
-
-        /// As a vault whose key has expired: this field reports not-logged-in
-        /// while the rest of the client still works.
-        pub fn with_logged_out_field(mut self, item: &str, field: &str) -> Self {
-            self.logged_out_fields.push((item.into(), field.into()));
-            self
-        }
-
-        /// As a vault that is locked for this field until the master password
-        /// is fed: what the agent's quiet client sees.
-        pub fn with_locked_field(mut self, item: &str, field: &str) -> Self {
-            self.locked_fields.push((item.into(), field.into()));
-            self
-        }
-
-        pub fn with_broken_field(mut self, item: &str, field: &str) -> Self {
-            self.broken_fields.push((item.into(), field.into()));
-            self
-        }
-
-        pub fn with_absent_field(mut self, item: &str, field: &str) -> Self {
-            self.absent_fields.push((item.into(), field.into()));
-            self
-        }
-    }
-
-    /// Whether `list` names this item's field.
-    fn lists(list: &[(String, String)], item: &str, field: &str) -> bool {
-        list.iter().any(|(id, f)| id == item && f == field)
-    }
-
-    #[async_trait::async_trait]
-    impl LpassClient for MockLpass {
-        async fn show_field(
-            &self,
-            item_id: &str,
-            field: &str,
-            access: Access,
-        ) -> Result<Zeroizing<Vec<u8>>, LpassError> {
-            self.fetch_log
-                .lock()
-                .unwrap()
-                .push((item_id.into(), field.into(), access));
-            if !self.logged_in {
-                return Err(LpassError::NotLoggedIn);
-            }
-            if lists(&self.logged_out_fields, item_id, field) {
-                return Err(LpassError::NotLoggedIn);
-            }
-            if lists(&self.locked_fields, item_id, field) && access != Access::Asking {
-                return Err(LpassError::Locked);
-            }
-            if lists(&self.absent_fields, item_id, field) {
-                return Err(LpassError::FieldNotFound {
-                    item: item_id.into(),
-                    field: field.into(),
-                });
-            }
-            if self.broken_items.iter().any(|id| id == item_id)
-                || lists(&self.broken_fields, item_id, field)
-            {
-                return Err(LpassError::CommandFailed {
-                    code: Some(1),
-                    stderr: "mock: broken item".into(),
-                });
-            }
-            let key = (item_id.to_string(), field.to_string());
-            match self.fields.get(&key) {
-                Some(value) => Ok(Zeroizing::new(value.clone())),
-                // Item exists (has other fields) -> lpass yields empty output;
-                // completely unknown item -> not found.
-                None if self.fields.keys().any(|(id, _)| id == item_id) => {
-                    Ok(Zeroizing::new(Vec::new()))
-                }
-                None => Err(LpassError::ItemNotFound(item_id.into())),
-            }
-        }
-
-        async fn ls(&self, _access: Access) -> Result<Vec<ItemSummary>, LpassError> {
-            if !self.logged_in {
-                return Err(LpassError::NotLoggedIn);
-            }
-            Ok(self.items.clone())
-        }
-    }
-}
+pub mod mock;

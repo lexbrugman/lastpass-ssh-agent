@@ -29,7 +29,7 @@ jobs:
       - uses: actions/checkout@v7.0.1
       # The release the dev image is built on (Dockerfile), so the gate here
       # and the gate there run one compiler; Renovate moves both in one PR.
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: dtolnay/rust-toolchain@1.100.0
         with:
           components: rustfmt, clippy
           # Type-checking only: the macOS-gated code never compiles on the
@@ -51,7 +51,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1
-      - uses: taiki-e/install-action@v2.90.3
+      - uses: taiki-e/install-action@v2.90.11
         with:
           tool: cargo-audit
       # Fails on any advisory against the locked tree except those
@@ -71,7 +71,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: llvm-tools-preview
-      - uses: taiki-e/install-action@v2.90.3
+      - uses: taiki-e/install-action@v2.90.11
         with:
           tool: cargo-llvm-cov
       - uses: Swatinem/rust-cache@v2.9.3
@@ -81,5 +81,6 @@ jobs:
       # bsdtar on macOS against GNU tar on Linux, and the archive it writes is
       # what users install. Same order as scripts/check.sh runs them in.
       - run: ./packaging/test-archive.sh
+      - run: ./packaging/test-verify-dist.sh
       - run: ./packaging/homebrew/test-generate-formula.sh
       - run: ./scripts/test.sh

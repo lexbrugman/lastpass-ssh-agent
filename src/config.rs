@@ -6,6 +6,10 @@ use serde::Deserialize;
 use crate::error::{Error, Result};
 use crate::platform;
 
+mod ownership;
+
+use ownership::open_with_writers;
+
 /// How signing requests are confirmed with the user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -56,11 +60,12 @@ pub enum MasterPassword {
     /// running agent's memory.
     #[default]
     Prompt,
-    /// Kept encrypted to a key held in the Secure Enclave, which releases it
-    /// only on Touch ID — so it cannot be taken silently by anything able to
-    /// trigger a signature. Falls back to `prompt` when there is nothing stored
-    /// yet, when the fingerprint is declined, or when the key needs seeding
-    /// again. macOS only; rejected at load elsewhere.
+    /// Typed once after each start, then kept in the agent's memory encrypted
+    /// to a key held in the Secure Enclave, which releases it only on Touch ID
+    /// — so a lock costs a fingerprint rather than typing, and it cannot be
+    /// taken silently by anything able to trigger a signature. Never written
+    /// to disk. Falls back to `prompt` whenever the fingerprint is declined or
+    /// the key can no longer be used. macOS only; rejected at load elsewhere.
     #[serde(rename = "touchid")]
     TouchId,
 }
@@ -68,9 +73,8 @@ pub enum MasterPassword {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KeyConfig {
-    /// `LastPass` item id (decimal digits, as shown by `lpass show` / `search`).
-    /// Ids are required to be numeric so they can never be mistaken for an
-    /// option when passed to lpass as an argument.
+    /// `LastPass` item id, as shown by `lpass show` / `search`; held to
+    /// `lpass::is_item_id`.
     pub id: String,
     /// Display name, used in confirmations and as the SSH key comment.
     #[serde(default)]
@@ -111,8 +115,6 @@ pub struct Config {
     #[serde(default)]
     pub askpass: Option<PathBuf>,
 
-    /// Where an encrypted key's passphrase comes from when the item's own
-    /// `Passphrase` field is empty.
     #[serde(default)]
     pub passphrase_fallback: PassphraseFallback,
 
@@ -125,8 +127,6 @@ pub struct Config {
     #[serde(default)]
     pub master_password_idle_secs: Option<u64>,
 
-    /// Where the master password comes from when the agent needs the vault
-    /// and holds none.
     #[serde(default)]
     pub master_password: MasterPassword,
 
@@ -144,6 +144,16 @@ pub struct Config {
     #[serde(default)]
     pub remember_approvals: bool,
 
+    /// Remember an approval even when its destination is unverified: a
+    /// request that came over a forward without naming its server, where the
+    /// host on the prompt is the forwarded side's word.
+    ///
+    /// Opt-in on top of `remember_approvals`, for forwarding to a machine
+    /// that talks to servers offering nothing else. It lets that machine
+    /// reuse one approval for a session with any server it names the same.
+    #[serde(default)]
+    pub remember_unverified_destinations: bool,
+
     #[serde(default)]
     pub keys: Vec<KeyConfig>,
 }
@@ -157,7 +167,7 @@ const fn default_lock_on_screen_lock() -> bool {
 }
 
 /// What `master_password_idle_secs` means when unset.
-const DEFAULT_MASTER_PASSWORD_IDLE: Duration = Duration::from_secs(3600);
+const DEFAULT_MASTER_PASSWORD_IDLE: Duration = Duration::from_hours(1);
 
 /// An hour is already far longer than anyone waits at a signing prompt, and
 /// the bound keeps `Instant::now() + timeout` well inside what the platform
@@ -181,29 +191,34 @@ impl Config {
     /// What a setup with no config file gets: exactly what an empty file
     /// parses to.
     ///
-    /// Parsed rather than constructed field by field, so it cannot drift.
-    /// A hand-written mirror still compiles when a new field's `#[serde(default)]`
-    /// says something else, and the two would then disagree about how the agent
-    /// behaves depending only on whether a file happens to exist.
+    /// Parsed rather than constructed field by field: a hand-written mirror
+    /// still compiles when a new field's `#[serde(default)]` says something
+    /// else, and the agent would then behave differently depending only on
+    /// whether a file happens to exist.
     fn empty() -> Self {
-        // Every field defaults, so the only way this fails is a bug in the
-        // struct's own serde attributes — which every other test would fail on.
         toml::from_str("").expect("a config of nothing but defaults must parse")
     }
 
     pub fn load(path: &Path) -> Result<Self> {
-        let raw = match std::fs::read_to_string(path) {
-            Ok(raw) => raw,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(Error::ConfigMissing(path.to_path_buf()))
-            }
-            Err(e) => {
-                return Err(Error::ConfigRead {
-                    path: path.to_path_buf(),
-                    source: e,
-                })
-            }
+        use std::io::Read as _;
+        let unreadable = |source| Error::ConfigRead {
+            path: path.to_path_buf(),
+            source,
         };
+        let (mut file, written_by) = match open_with_writers(path) {
+            Ok(opened) => opened,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Error::ConfigMissing(path.to_path_buf()));
+            }
+            Err(e) => return Err(unreadable(e)),
+        };
+        // Before a byte of it is read: what the file says is of no interest
+        // until it is known whose it is.
+        if let Some(untrusted) = written_by.someone_other_than(platform::effective_uid()) {
+            return Err(Error::ConfigInvalid(untrusted.said_of(path)));
+        }
+        let mut raw = String::new();
+        file.read_to_string(&mut raw).map_err(unreadable)?;
         refuse_misnamed(&raw)?;
         let mut config: Self = toml::from_str(&raw).map_err(|e| Error::ConfigParse {
             path: path.to_path_buf(),
@@ -231,13 +246,13 @@ impl Config {
         if ids.len() != self.keys.len() {
             return Err(Error::ConfigInvalid("duplicate key ids in [[keys]]".into()));
         }
-        if let Some(socket) = &self.socket {
-            if !socket.is_absolute() {
-                return Err(Error::ConfigInvalid(format!(
-                    "socket path {} must be absolute — SSH clients resolve SSH_AUTH_SOCK from their own working directory",
-                    socket.display()
-                )));
-            }
+        if let Some(socket) = &self.socket
+            && !socket.is_absolute()
+        {
+            return Err(Error::ConfigInvalid(format!(
+                "socket path {} must be absolute — SSH clients resolve SSH_AUTH_SOCK from their own working directory",
+                socket.display()
+            )));
         }
         // Resolved from a working directory nothing chooses on purpose — a
         // service's is `/` — and `doctor` and `start` could resolve them from
@@ -255,6 +270,11 @@ impl Config {
                 "confirm = \"askpass\" requires `askpass` to point at a helper program".into(),
             ));
         }
+        if self.remember_unverified_destinations && !self.remember_approvals {
+            return Err(Error::ConfigInvalid(
+                "remember_unverified_destinations needs remember_approvals = true".into(),
+            ));
+        }
         if self.confirm_timeout_secs == 0 || self.confirm_timeout_secs > MAX_CONFIRM_TIMEOUT_SECS {
             return Err(Error::ConfigInvalid(format!(
                 "confirm_timeout_secs must be between 1 and {MAX_CONFIRM_TIMEOUT_SECS}"
@@ -264,11 +284,6 @@ impl Config {
         // rather than by failing to parse, because the mode is a reasonable
         // thing to write in a config shared between machines and deserves an
         // answer naming the platform.
-        //
-        // Each check is compiled out on the platform that supports the mode,
-        // where it could only ever be false. A runtime `cfg!` would leave a
-        // branch no test on either platform can take, which the coverage gate
-        // refuses.
         #[cfg(not(target_os = "macos"))]
         if self.uses_fallback(PassphraseFallback::Keychain) {
             return Err(Error::ConfigInvalid(
@@ -310,8 +325,7 @@ impl Config {
             .any(|key| self.passphrase_fallback(key) == wanted)
     }
 
-    /// How long a held master password may go unused: the configured idle
-    /// time, an hour when none is, and no limit for `0`.
+    /// How long a held master password may go unused; `None` is no limit.
     pub const fn master_password_idle(&self) -> Option<Duration> {
         match self.master_password_idle_secs {
             None => Some(DEFAULT_MASTER_PASSWORD_IDLE),
@@ -320,7 +334,6 @@ impl Config {
         }
     }
 
-    /// Resolved socket path (config override or platform default).
     pub fn socket_path(&self) -> Result<PathBuf> {
         self.socket
             .clone()
@@ -382,6 +395,7 @@ fn expand_tilde(path: PathBuf) -> PathBuf {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     fn parse(s: &str) -> Result<Config> {
         refuse_misnamed(s)?;
@@ -406,7 +420,7 @@ mod tests {
     fn load_missing_file_and_load_or_default() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        assert!(matches!(Config::load(&path), Err(Error::ConfigMissing(_))));
+        assert_matches!(Config::load(&path), Err(Error::ConfigMissing(_)));
         let config = Config::load_or_default(&path).unwrap();
         assert!(config.keys.is_empty());
         assert_eq!(config.confirm, ConfirmMode::default());
@@ -421,11 +435,8 @@ mod tests {
     fn load_parse_error_is_reported_with_path() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        std::fs::write(&path, "not = valid = toml").unwrap();
-        assert!(matches!(
-            Config::load(&path),
-            Err(Error::ConfigParse { .. })
-        ));
+        crate::testutil::fixtures::write_config(&path, "not = valid = toml");
+        assert_matches!(Config::load(&path), Err(Error::ConfigParse { .. }));
         // load_or_default only forgives a MISSING file, not a broken one
         assert!(Config::load_or_default(&path).is_err());
     }
@@ -442,18 +453,56 @@ mod tests {
         let path = dir.path().join("config.toml");
         std::fs::write(&path, "").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
-        assert!(matches!(Config::load(&path), Err(Error::ConfigRead { .. })));
+        assert_matches!(Config::load(&path), Err(Error::ConfigRead { .. }));
+    }
+
+    #[test]
+    fn a_config_someone_else_can_write_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "confirm_timeout_secs = 60\n").unwrap();
+
+        // yours alone to write, whoever may read it
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(Config::load(&path).unwrap().confirm_timeout_secs, 60);
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o664)).unwrap();
+        let err = Config::load(&path).unwrap_err();
+        assert_matches!(err, Error::ConfigInvalid(_));
+        let said = err.to_string();
+        assert!(
+            said.contains("can be written by group or others (mode 664)"),
+            "{said}"
+        );
+        assert!(
+            said.contains("replace it with a copy of your own that only you can write"),
+            "{said}"
+        );
+        // not forgiven the way a missing file is
+        assert!(Config::load_or_default(&path).is_err());
+    }
+
+    #[test]
+    fn a_config_that_cannot_be_read_once_open_is_a_read_error() {
+        // a directory opens, and is nobody else's to write, and has no text
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(
+            dir.path(),
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+        )
+        .unwrap();
+        assert_matches!(Config::load(dir.path()), Err(Error::ConfigRead { .. }));
     }
 
     #[test]
     fn load_expands_tilde_in_all_paths() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        std::fs::write(
+        crate::testutil::fixtures::write_config(
             &path,
             "socket = \"~/s.sock\"\nlpass_path = \"~/bin/lpass\"\naskpass = \"~/bin/ask\"\nconfirm = \"askpass\"\n",
-        )
-        .unwrap();
+        );
         let config = Config::load(&path).unwrap();
         let home = dirs::home_dir().unwrap();
         assert_eq!(config.socket.unwrap(), home.join("s.sock"));
@@ -489,15 +538,19 @@ mod tests {
         assert!(parse("confirm_timeout_secs = 0").is_err());
         // an unbounded value would overflow Instant arithmetic at signing time
         assert!(parse("confirm_timeout_secs = 18446744073709551615").is_err());
-        assert!(parse(&format!(
-            "confirm_timeout_secs = {MAX_CONFIRM_TIMEOUT_SECS}"
-        ))
-        .is_ok());
-        assert!(parse(&format!(
-            "confirm_timeout_secs = {}",
-            MAX_CONFIRM_TIMEOUT_SECS + 1
-        ))
-        .is_err());
+        assert!(
+            parse(&format!(
+                "confirm_timeout_secs = {MAX_CONFIRM_TIMEOUT_SECS}"
+            ))
+            .is_ok()
+        );
+        assert!(
+            parse(&format!(
+                "confirm_timeout_secs = {}",
+                MAX_CONFIRM_TIMEOUT_SECS + 1
+            ))
+            .is_err()
+        );
     }
 
     #[test]
@@ -562,13 +615,13 @@ id = "1"
     fn the_idle_time_is_an_hour_unless_said_otherwise_and_zero_is_forever() {
         assert_eq!(
             parse("").unwrap().master_password_idle(),
-            Some(Duration::from_secs(3600))
+            Some(Duration::from_hours(1))
         );
         assert_eq!(
             parse("master_password_idle_secs = 300")
                 .unwrap()
                 .master_password_idle(),
-            Some(Duration::from_secs(300))
+            Some(Duration::from_mins(5))
         );
         // a footgun, but one a config is entitled to ask for
         assert_eq!(
@@ -597,6 +650,20 @@ id = "1"
                 .unwrap()
                 .remember_approvals
         );
+    }
+
+    #[test]
+    fn unverified_destinations_are_remembered_only_on_top_of_remembering() {
+        assert!(!parse("").unwrap().remember_unverified_destinations);
+        assert!(
+            parse("remember_approvals = true\nremember_unverified_destinations = true")
+                .unwrap()
+                .remember_unverified_destinations
+        );
+        let error = parse("remember_unverified_destinations = true")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("needs remember_approvals"), "{error}");
     }
 
     #[test]
@@ -677,12 +744,14 @@ id = "1"
         assert!(parse("passphrase_fallback = \"prompt\"\n[[keys]]\nid = \"1\"").is_ok());
         // A global value every pinned key overrides is never reached, so it is
         // not grounds for refusing the config.
-        assert!(parse(
-            "passphrase_fallback = \"keychain\"\n\
+        assert!(
+            parse(
+                "passphrase_fallback = \"keychain\"\n\
              [[keys]]\nid = \"1\"\npassphrase_fallback = \"prompt\"\n\
              [[keys]]\nid = \"2\"\npassphrase_fallback = \"error\""
-        )
-        .is_ok());
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -711,12 +780,14 @@ id = "1"
             assert!(error.contains("only supported on Linux"), "{text}: {error}");
         }
         // and a global value every pinned key overrides is never reached
-        assert!(parse(
-            "passphrase_fallback = \"secretservice\"\n\
+        assert!(
+            parse(
+                "passphrase_fallback = \"secretservice\"\n\
              [[keys]]\nid = \"1\"\npassphrase_fallback = \"prompt\"\n\
              [[keys]]\nid = \"2\"\npassphrase_fallback = \"error\""
-        )
-        .is_ok());
+            )
+            .is_ok()
+        );
     }
 
     #[test]

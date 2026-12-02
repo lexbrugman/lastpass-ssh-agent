@@ -57,7 +57,8 @@ fn process_path(pid: i32) -> Option<String> {
             )
         };
         let len = usize::try_from(len).ok().filter(|l| *l > 0)?;
-        Some(String::from_utf8_lossy(&buf[..len]).to_string())
+        buf.truncate(len);
+        Some(String::from_utf8_lossy_owned(buf))
     }
     #[cfg(target_os = "linux")]
     {
@@ -156,7 +157,7 @@ fn origin_chain_from(
 /// How an ancestor is named: the app bundle when it runs from one — the
 /// outermost, so a helper process inside an editor is named for the editor —
 /// and the executable's file name otherwise. `path` is escaped text already.
-fn display_name(path: &str) -> String {
+pub fn display_name(path: &str) -> String {
     let bundle = path
         .split('/')
         .find_map(|part| part.strip_suffix(".app"))

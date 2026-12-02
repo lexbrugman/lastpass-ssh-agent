@@ -9,81 +9,26 @@ memory, and discards the key material.
 ssh ──(SSH agent protocol)──▶ lastpass-ssh-agent ──(spawns)──▶ lpass ──▶ LastPass vault
 ```
 
-## Security model — read this first
+## Security model
 
-What this agent **guarantees**:
+- **No filesystem persistence, no caching.** The private key is fetched from
+  `lpass` over a pipe for each signature, used in memory, and zeroized.
+- **User-visible signing.** By default every signature asks first, naming the
+  key and the requesting process. A denial, a timeout and a prompt that
+  cannot be shown all mean no.
+- **The host is named, and forwarding is visible.** For a client that binds
+  its session (OpenSSH 8.9 and later), the prompt names the host a request is
+  for and says when it arrived over a forwarded agent. Over a forward, a host
+  the request itself does not name is marked **unverified destination**: the
+  forwarded side supplied it, and the session may be with another server.
+- **Read-only agent.** `ssh-add` cannot add, remove or lock anything.
 
-- **No filesystem persistence.** The private key is fetched from `lpass`
-  over a pipe, parsed in memory, used for one signature, and zeroized. It is
-  never written to disk, never passed through a shell, argv, or environment.
-- **No caching.** There is deliberately no private-key cache. Each signature
-  is a fresh fetch. (Public keys and item metadata are written down beside the
-  socket between starts — they are not secrets; see [Starting without the
-  vault](#starting-without-the-vault).)
-- **User-visible signing.** By default every signature asks first — a native
-  dialog on macOS, a `/dev/tty` prompt on Linux — naming the key, the
-  requesting process and what it was started from (its parent processes up to
-  the terminal or app, so a push from your editor reads as such), with *Deny*
-  as the default and cancel button. Timeouts, missing GUI sessions and helper
-  failures all fail closed to Deny.
-- **The host is named, and forwarding is visible.** The agent implements
-  `session-bind@openssh.com`, so the prompt names the host each request is for
-  — by hostname where `known_hosts` records one for that key, by fingerprint
-  otherwise — and each hop proved possession of its host key. A host whose
-  key is a certificate is bound like any other and shown by the fingerprint
-  of the key inside it. When the request
-  arrived over a connection you forwarded with `ssh -A` it says so and warns
-  that it may have originated there rather than on your machine; without that,
-  a relayed request looks identical to one you made yourself. Bindings whose
-  signature does not verify are refused and never displayed, and on a bound
-  connection only a user-authentication request for the session bound last is
-  signed — a binding is a host's signature over a session id and nothing else,
-  replayable by anyone who has connected to that host, so what is signed has
-  to say which session it is for. Nothing binds after the destination, and a
-  binding seen before changes nothing.
-- **Read-only agent.** `ssh-add` (add/remove/lock/unlock) is refused. The
-  agent serves every usable SSH Key item the account can see, shared folders
-  included — what you can use in the vault, you can use here, for the key
-  types listed under [Notes & limitations](#notes--limitations) — or, with
-  `[[keys]]` pinned in the config, exactly those and nothing else.
+What it cannot guarantee: the key does leave LastPass. `lpass` hands the
+agent the actual private-key bytes, so an attacker who can read this
+process's memory, or who owns your user account, wins regardless. The agent
+also holds your master password in memory while the vault is unlocked.
 
-What it **cannot** guarantee:
-
-- **The key does leave LastPass.** `lpass` hands the agent the actual
-  private-key bytes; this is not an HSM-style `sign(key_id, data)` API.
-  During a signature, plaintext key material exists briefly in `lpass`, the
-  pipe, and this agent's memory. An attacker who can read this process's
-  memory — or who owns your user account — wins regardless.
-- What **is** done cheaply: no other process of yours may attach a debugger
-  to the agent or read its memory (`PR_SET_DUMPABLE=0` on Linux,
-  `PT_DENY_ATTACH` on macOS — root excepted, as with ssh-agent; and this
-  process only: `lpass` runs as an ordinary child for the few hundred
-  milliseconds of each call, where on Linux Yama's `ptrace_scope` is what
-  stands between it and your other processes), the held
-  master password is pinned in RAM and excluded from dumps (`mlock`, and
-  `MADV_DONTDUMP` on Linux), core dumps disabled (`RLIMIT_CORE=0`),
-  `umask 077`, socket directory forced to `0700`/owner-only with symlink
-  refusal, socket `0600`, lpass environment allowlisted, `ssh_agent_lib` debug
-  logging capped (its request dumps could contain a private key a client tried
-  to add). Key material itself is not pinned: it lives milliseconds per
-  signature.
-- **Your master password** is handled by this agent: asked for when the
-  vault is locked, held in memory while it is unlocked, and forgotten when
-  the screen locks, when it has gone unused for `master_password_idle_secs`,
-  and when the agent stops.
-  Each `lpass` call is fed it over a pipe and told not to start `lpass`'s own
-  agent, so nothing this agent does leaves the vault open machine-wide — see
-  [How the vault is opened](#how-the-vault-is-opened). It lives in a
-  zeroizing buffer, is never logged, never written, and never placed in argv
-  or the environment.
-  [`"touchid"`](#keeping-it-behind-touch-id) is the one setting that keeps it
-  at rest: it is written to disk, encrypted to a key that never leaves the
-  Secure Enclave of the Mac it was created on, and that macOS will not use
-  without your fingerprint. Copies of the file are inert anywhere else. That
-  is a deliberate trade of a stored secret for a hardware-enforced gate, and
-  worth reading that section before turning it on. (Key *passphrases* are a
-  separate setting with a store of their own — see
-  [`passphrase_fallback`](#keeping-the-passphrase-out-of-the-vault).)
+Read [the full security model](docs/security.md) before relying on this.
 
 ## Install
 
@@ -103,7 +48,10 @@ Without Homebrew, take the archive for your platform straight from the
 ```sh
 target=x86_64-unknown-linux-musl   # or aarch64-unknown-linux-musl, *-apple-darwin
 curl -fsSLO "https://github.com/lexbrugman/lastpass-ssh-agent/releases/latest/download/lastpass-ssh-agent-${target}.tar.xz"
-gh attestation verify "lastpass-ssh-agent-${target}.tar.xz" --repo lexbrugman/lastpass-ssh-agent
+gh attestation verify "lastpass-ssh-agent-${target}.tar.xz" \
+    --repo lexbrugman/lastpass-ssh-agent \
+    --source-ref refs/heads/master \
+    --signer-workflow lexbrugman/lastpass-ssh-agent/.github/workflows/publish-release.yml
 tar -xJf "lastpass-ssh-agent-${target}.tar.xz"
 install -m 755 lastpass-ssh-agent /usr/local/bin/
 ```
@@ -112,9 +60,17 @@ The `gh attestation verify` line is the check worth making. Every archive is
 attested by the workflow that built it, and verifying the attestation proves
 the file came out of this repository's release pipeline, from the commit it
 names, unmodified — something a checksum downloaded from beside the archive
-cannot, since whoever could replace the one could replace the other. (The
-`.sha256` beside each archive is there for the Homebrew formula and for
-spotting a corrupt download; it is not a defence against a substituted one.)
+cannot, since whoever could replace the one could replace the other. The
+last two flags are what make it the *release* pipeline: without them any
+workflow on any branch of the repository would do, and a branch can carry a
+workflow of its own. (The `.sha256` beside each archive is there for the
+Homebrew formula and for spotting a corrupt download; it is not a defence
+against a substituted one.)
+
+Homebrew does not check the attestation: it verifies attestations only for
+its own core bottles, and for a tap it holds a download to the `sha256` in
+the formula. What stands behind that hash is the tap itself, which only a
+release from `master` can write to.
 
 > The tap is populated by the release pipeline. If `brew install` cannot find
 > the formula, the tap does not exist yet — build from source.
@@ -145,43 +101,8 @@ $ lastpass-ssh-agent --version
 lastpass-ssh-agent 2026.810.0-5-g4f2a9c1e77b3 (2026-08-10, commit 4f2a9c1e77b3)
 ```
 
-### Following the dev branch
-
-The formula carries a `head` spec, so the same formula serves both tracks:
-
-```sh
-brew install --HEAD lexbrugman/tap/lastpass-ssh-agent   # dev, from scratch
-brew upgrade --fetch-HEAD lastpass-ssh-agent            # move it forward
-```
-
-Switching an existing install between the tracks is always uninstall then
-install, in both directions — `brew reinstall` has no `--HEAD` option and
-cannot move one across:
-
-```sh
-brew uninstall lastpass-ssh-agent && brew install --HEAD lastpass-ssh-agent
-brew uninstall lastpass-ssh-agent && brew install lastpass-ssh-agent
-```
-
-Two things are easy to trip over. A HEAD install builds from source, so
-Homebrew installs a Rust toolchain as a build dependency and every update
-recompiles, where a release install unpacks a prebuilt binary. And
-`--fetch-HEAD` is not optional: without it Homebrew only re-examines the branch
-when a new version is released, so a plain `brew upgrade` leaves a dev install
-sitting on the commit it was built from.
-
-On macOS a HEAD build also compiles a small Swift file — the part of
-`master_password = "touchid"` that only CryptoKit can do. Apple's Command Line
-Tools are enough for it; Xcode is not required. `xcode-select --install` if
-`swiftc` is missing. A release install compiles nothing, so none of this
-applies there, and Linux has no Swift in the build at all.
-
-`brew list --versions` shows `HEAD-<sha>` for a dev install, and `--version`
-reports the real commit either way, so it is always clear what is running.
-Switching tracks replaces the binary but not the running agent, so restart the
-service afterwards; saved passphrases are keyed by key fingerprint and are
-unaffected. A config using a dev-only setting will stop an older release
-from starting at all, since unknown values are rejected rather than ignored.
+To track the `dev` branch instead of releases, see [Following the dev
+branch](docs/running.md#following-the-dev-branch).
 
 ## Setup
 
@@ -199,235 +120,9 @@ no secret fields are touched during discovery).
    pin-ready snippets; `lastpass-ssh-agent list` prints the keys the agent
    would actually serve, with fingerprints.
 
-### Optional config
-
-`~/.config/lastpass-ssh-agent/config.toml` — for pinning specific items
-(the strictest mode: only listed ids are ever served, and startup skips the
-vault scan) or tuning behavior:
-
-```toml
-# confirm = "osascript"        # default on macOS; tty | askpass | off
-# askpass = "/usr/bin/ssh-askpass"   # required when confirm = "askpass"
-# confirm_timeout_secs = 30
-# socket = "~/Library/Application Support/lastpass-ssh-agent/agent.sock"
-# lpass_path = "/opt/homebrew/bin/lpass"
-
-# Where an encrypted key's passphrase comes from when the item's own
-# Passphrase field is empty. "prompt" (default) asks you every time;
-# "keychain" (macOS) and "secretservice" (Linux) ask once and remember;
-# "error" refuses to sign.
-# passphrase_fallback = "prompt"
-
-# How long the agent keeps the master password once it has asked for it,
-# counted from the last signature that used it. Unset is an hour; 0 keeps
-# it until the screen locks or the agent stops.
-# master_password_idle_secs = 3600
-
-# Where the master password comes from when the vault is locked. "prompt"
-# (default) asks you, any platform; "touchid" (macOS) releases it on Touch
-# ID, falling back to asking.
-# master_password = "prompt"
-
-# Forget the master password when the screen locks, not just the display.
-# On by default; macOS and Linux (through logind's LockedHint).
-# lock_on_screen_lock = true
-
-# Once you approve a signature, approve the same key for the same requester
-# and hosts without asking, until the vault locks. Off by default.
-# remember_approvals = false
-
-# Pin items (disables auto-discovery); `search` prints these snippets.
-[[keys]]
-id = "7482913650418273946"     # stable LastPass item id (names are ambiguous)
-name = "github"
-# confirm = false              # per-key override
-# passphrase_fallback = "error"  # per-key override
-```
-
-### Keeping the passphrase out of the vault
-
-A populated `Passphrase` field is always used, and nothing else is consulted.
-Leave that field **empty** and the agent asks you for the passphrase instead,
-which is what separates the two secrets:
-
-```text
-encrypted private key -> LastPass
-passphrase            -> only ever in your head, typed per session
-```
-
-Whoever steals the vault then holds a key they cannot use. The prompt appears
-on the same channel as your confirmations (`osascript`, `tty` or `askpass`);
-with `confirm = "off"` it uses the platform default, since silencing approval
-prompts does not mean you cannot be reached. Set
-`passphrase_fallback = "error"` if an encrypted key with an empty `Passphrase`
-field should simply refuse to sign instead.
-
-The agent can also remember the answer, so the separation costs one prompt per
-key rather than one per session. Each platform has its own store, and each name
-is accepted only where it works — rejected at startup elsewhere, rather than
-silently doing nothing:
-
-```toml
-passphrase_fallback = "keychain"       # macOS: the login keychain
-passphrase_fallback = "secretservice"  # Linux: gnome-keyring, KWallet, KeePassXC
-```
-
-Neither store then holds both halves, so compromising one alone yields nothing
-usable. Each key gets its own entry under the service `lastpass-ssh-agent`,
-keyed by the key's SHA-256 fingerprint — so renaming or recreating the vault item
-still finds the passphrase, several keys are remembered independently, and
-deleting one entry in Keychain Access or Seahorse revokes just that key.
-
-A passphrase is stored only *after* it has decrypted the key, so a typo never
-becomes a stored credential, and one that stops working prompts for a
-correction rather than locking the key. The entry takes the surrounding store's
-ordinary protection — the login keychain's, or the desktop collection's —
-deliberately without a per-signature authorization dialog on top of the agent's
-own confirmation.
-
-On Linux this speaks `org.freedesktop.secrets`, so whichever of gnome-keyring,
-KWallet or KeePassXC is running will answer; the secret is encrypted for the
-session rather than crossing the bus in the clear. It needs a session bus and a
-collection that can be unlocked, which a headless `ssh` login has neither of —
-there the agent simply asks you for the passphrase instead, the same as it does
-when a store cannot be read for any other reason.
-
-Two properties are what stop a local prompt from becoming a way around the
-vault:
-
-- A **wrong** `Passphrase` field fails the signature. Fallback happens when
-  the field is *absent*, never when it is present and does not work —
-  otherwise anything able to draw a dialog could override a passphrase you
-  pinned in the vault.
-- Nothing is cached, in any mode. Each signature fetches the key, resolves the
-  passphrase, decrypts, signs, and wipes both. These are passphrase stores, not
-  key stores.
-
-### How the vault is opened
-
-`lpass` derives a key from your master password and, left to itself, parks it
-in an agent process of its own for an hour — where anything running as you can
-use it to read the **whole vault**, not just the SSH keys. This agent never
-lets that happen on its account. Every `lpass` call it makes is told not to
-start that agent (`LPASS_AGENT_DISABLE`), is fed the master password over a
-pipe, derives the key, uses it and exits. Between calls the only thing kept is
-the password itself, in this process.
-
-Each call is first tried without a password, because a vault you unlocked
-yourself in a shell answers it: `lpass` still reads an agent that is already
-running, and this agent uses it as it finds it and never locks it. Only a
-locked vault costs a prompt, and the answer is then held until one of the
-things below forgets it.
-
-One way of opening the vault is outside all of this: `lpass login
---plaintext-key` writes the vault's key to disk, where it never expires and
-every process running as you can use it. Nothing below can close a vault
-opened that way, so `doctor` fails when it finds that file.
-
-### Locking the vault with the screen
-
-```toml
-lock_on_screen_lock = true       # the default
-```
-
-The agent watches the screen and forgets the master password the moment it
-locks, so walking away shuts the vault and not just the display. The LastPass
-*session* survives, so the way back is your master password, not a fresh login
-with a second factor — and you are not asked for it on unlock, only when a
-signature actually needs the vault again.
-
-Reading the screen's lock state is the one part of this a platform has to
-provide, and two do: macOS through its window server, Linux through logind's
-`LockedHint`. Elsewhere the setting is refused at startup rather than ignored,
-and the default is off.
-
-The Linux side is only as good as the desktop's reporting: GNOME and KDE both
-set `LockedHint` when they lock, but a session that never sets it looks
-permanently unlocked and nothing here can tell that apart from a screen nobody
-has locked. There is also nothing to read without logind — a container, or a
-plain `ssh` login — and the agent then logs that it is not watching instead of
-pretending to; the idle time below still applies.
-
-### Being asked for the master password
-
-```toml
-master_password = "prompt"     # the default; or "touchid" on macOS
-```
-
-When a signature finds the vault locked, the agent asks you for the master
-password itself — through whatever `confirm` already selects, so the prompt
-looks like every other one this agent shows — and holds the answer until the
-screen locks, the idle time passes or the agent stops. A dismissed prompt fails
-that signature and nothing else.
-
-There is no way to switch this off: an agent that could not open the vault
-would fail every signature after a screen lock, and any other value for
-`master_password` is refused at startup.
-
-### Keeping it behind Touch ID
-
-```toml
-master_password = "touchid"      # macOS only
-```
-
-```sh
-lastpass-ssh-agent store-master-password
-```
-
-The setup command asks once, checks that what you typed actually opens the
-vault, and keeps it only if it does — so a typo never becomes a stored
-credential, and setting it up proves the whole arrangement works rather than
-only that a password was typed. To make that check possible it first ends the
-`lpass` agent your shell may have left running, since a vault that is already
-open would answer without the password ever being read; that is the one time
-this agent locks a vault it did not open.
-
-After that a locked vault costs a fingerprint instead of typing your master
-password. The password is encrypted to a key generated inside your Mac's
-**Secure Enclave**, which never leaves it and which macOS will not use until
-the fingerprint sensor says so. The enforcement is the system's, not this
-agent's: something able to trigger signatures can make the prompt appear, but
-cannot answer it, and copying the files away gains nothing because the key
-cannot leave the Enclave. That is
-the difference between this and simply storing the password — without the
-constraint, anything running as you could take the key to the whole vault
-silently.
-
-The Touch ID sheet says what it is for — *unlock your LastPass vault* — rather
-than appearing unexplained, so one you were not expecting is one you can refuse.
-
-The key is bound to the fingerprints enrolled when you set it up. Adding or
-removing one invalidates it by design, and the agent says so and falls back to
-asking until you run `store-master-password` again. A stored password that
-`lpass` rejects — you changed it, say — is likewise not asked for again until
-then.
-
-Two things it does not change. The confirmation dialog still runs, separately
-and unchanged, naming the key, fingerprint, requester and host — Touch ID
-authorises opening the vault, never a signature. And until you have run
-`store-master-password`, or on a Mac with no Secure Enclave, or whenever the
-fingerprint is declined, it behaves exactly like `"prompt"`.
-
-To stop keeping it:
-
-```sh
-lastpass-ssh-agent forget-master-password
-```
-
-Run that before switching back to `"prompt"`, so nothing stays at rest that
-the config does not name.
-
-### How long the master password is held
-
-```toml
-master_password_idle_secs = 3600     # the default; 0 means until lock or exit
-```
-
-Counted from the last signature that used it, not from when it was typed, so a
-busy hour never asks and a quiet one does. `0` keeps it until the screen locks
-or the agent stops — a deliberate footgun rather than one to forbid. Shorter
-values make each idle stretch cost a prompt; there is no reason to match it to
-anything `lpass` does, because nothing `lpass` does here outlives a call.
+[Configuration](docs/configuration.md) covers the optional config file:
+pinning keys, where passphrases and the master password come from, and how
+signatures are confirmed.
 
 ## Run
 
@@ -448,423 +143,20 @@ ssh github.com      # pops the confirmation dialog, then signs
 If you log out of LastPass while the agent runs, signatures fail with a
 clear log message; `lpass login` in any terminal and retry — the agent does
 not need a restart. A vault that is merely locked
-[prompts you](#being-asked-for-the-master-password) instead of failing.
+[prompts you](docs/configuration.md#being-asked-for-the-master-password) instead of failing.
 
-### Starting without the vault
+To start it at login, and to start it without the vault open, see [Running
+the agent](docs/running.md).
 
-The agent writes the identities it serves — item ids, names and public keys,
-nothing secret — to `agent.sock.identities` beside the socket. The next start
-reads that instead of the vault, so it binds at once whether the vault is open
-or not, and the vault is opened only when a signature needs it. So only the
-very first start reads the vault, and every start after it asks for nothing:
-nothing but signing touches the vault. A first start that finds the vault
-locked asks for the master password like a signature would; one that cannot
-ask — no prompt it can show, or no login — fails and says so. Under a service
-manager that would be a restart loop, so run `list` once with the vault open
-before enabling the service: it writes the same file.
+## Documentation
 
-After a signature succeeds the agent refreshes its set and the file in the
-background, at most once an hour — so a key added to the vault appears on the
-first signature that falls outside that hour, without a restart. A start does
-the same if the vault is open at the time. A new key cannot announce itself, so
-if nothing is signing with an existing key and the vault is locked: unlock it,
-run `list`, which rewrites the file, and restart. A running agent keeps its own
-set until its next refresh. A signature that finds the vault contradicting the file — a key
-rotated inside its item, or the item gone — discards it, and the next start reads
-the vault again. `doctor` reports what is written down.
+A release archive carries this file alone; the guides it links to are at
+<https://github.com/lexbrugman/lastpass-ssh-agent/tree/master/docs>.
 
-### Start automatically
-
-Installed via Homebrew, one command covers both platforms — it writes a
-launchd user agent on macOS and a systemd `--user` unit on Linux:
-
-```sh
-brew services start lastpass-ssh-agent
-```
-
-Do **not** use `sudo brew services`: as a system daemon the agent has no GUI
-session, so every confirmation prompt fails closed and nothing is ever
-signed. On Linux a background service also has no terminal, so the default
-`tty` confirmation cannot work — set `confirm = "askpass"` with a helper such
-as `/usr/bin/ssh-askpass` before starting it. And before the first start as
-a service, run `lastpass-ssh-agent list` once with the vault open: that
-writes the identities down, so the service never has to read the vault at
-startup (see [Starting without the vault](#starting-without-the-vault)).
-
-<details>
-<summary>Managing launchd yourself instead</summary>
-
-`~/Library/LaunchAgents/com.lastpass-ssh-agent.plist`:
-
-```xml
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
-  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>com.lastpass-ssh-agent</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>/usr/local/bin/lastpass-ssh-agent</string>
-    <string>start</string>
-  </array>
-  <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><true/>
-  <key>EnvironmentVariables</key>
-  <dict>
-    <!-- launchd's default PATH has no Homebrew dirs; without this the agent
-         cannot find lpass (alternatively set `lpass_path` in the config) -->
-    <key>PATH</key>
-    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
-  </dict>
-  <!-- your own directory, not /tmp: a log in a shared directory can be
-       pre-created by another user, and the agent's names what you sign with -->
-  <key>StandardErrorPath</key>
-  <string>/Users/you/Library/Logs/lastpass-ssh-agent.log</string>
-</dict>
-</plist>
-```
-
-```sh
-launchctl load ~/Library/LaunchAgents/com.lastpass-ssh-agent.plist
-```
-
-</details>
-
-Then set `SSH_AUTH_SOCK` in your shell profile via
-`eval "$(lastpass-ssh-agent env)"`, or per host in `~/.ssh/config`:
-
-```
-Host github.com
-    IdentityAgent "~/Library/Application Support/lastpass-ssh-agent/agent.sock"
-```
-
-Note that `IdentityAgent` **overrides `SSH_AUTH_SOCK`**, so once it is set,
-pointing `SSH_AUTH_SOCK` at a different agent has no effect for those hosts
-— use `ssh -F /dev/null` (or a different `Host` block) when you want to test
-another agent.
-
-## Confirmation modes
-
-| mode | behavior |
-|---|---|
-| `osascript` (macOS default) | Native dialog: key name, fingerprint, requesting process (pid/uid via the socket's peer credentials) and what it was started from, and the bound host. Deny is default + cancel; expiry = Deny; no GUI session = Deny. Vault-sourced strings are passed as AppleScript *arguments*, never spliced into code. |
-| `tty` (Linux default) | Prompt on the agent's own `/dev/tty`; type `yes` to approve. |
-| `askpass` | Runs the program in `askpass` with the prompt as its argument; exit 0 approves. `SSH_ASKPASS_PROMPT=confirm` is set, so OpenSSH-compatible helpers show a yes/no dialog rather than their password prompt — without it, clicking OK would approve whatever was typed. |
-| `off` | No confirmation (socket permissions are then your only guard, as with stock ssh-agent). |
-
-### Remembering approvals
-
-```toml
-remember_approvals = true
-```
-
-With this on, approving a signature answers the same question the next time
-it is asked — the same key, for the same process started from the same chain,
-bound to the same hosts — until the vault locks: the screen locks, the master
-password goes unused for `master_password_idle_secs`, the agent has to ask for
-it again for any reason, or the agent stops. (A vault your shell unlocked
-expires without telling the agent; the request that finds it locked asks for
-the master password, and approvals end there.) A
-`git push` from your editor then costs one prompt per unlock rather than one
-per push.
-
-Off by default, because the trade is real: while an approval stands, anything
-able to drive that application can sign with that key unasked — and what a
-request "was started from" is what the kernel reports about a process running
-as you, which a process running as you can arrange. The prompt itself is
-unchanged, and a request that differs in any of the words it shows — another
-key, another host, another place it was started from — asks again.
-
-One limit: a vault your shell keeps open is outside the agent's view. It sees
-that vault lock only when a request of its own has to ask for the master
-password, so a shell that locks and reopens the vault between two requests
-does not end approvals given before it. If that matters, let the agent do the
-unlocking — do not run `lpass` yourself — and every lock is one it sees.
-
-## Notes & limitations
-
-- **Passphrase-protected keys** work: the agent reads the item's
-  `Passphrase` field and decrypts in memory. Storing key + passphrase in the
-  same vault item means the passphrase adds nothing against a vault
-  compromise — it only protects the key blob in transit/backups. Leaving that
-  field empty is what buys the separation; see [Keeping the passphrase out of
-  the vault](#keeping-the-passphrase-out-of-the-vault).
-- **Secret prompts share `confirm_timeout_secs`** (30s by default) — the key
-  passphrase and the master password. Generous for pressing a button, tight for
-  typing a long secret; raise it if entry keeps timing out.
-- **Suspending a `tty` passphrase prompt leaves the terminal with echo off.**
-  Ctrl-Z skips the cleanup a timeout or cancellation runs, so the shell comes
-  back not showing what you type and anything half-typed stays queued for it.
-  `stty sane` restores it; finishing or cancelling the prompt avoids it.
-- **`HashKnownHosts` means the prompt shows fingerprints, not hostnames.** A
-  hashed entry stores the name as a salted MAC, which can only be tested
-  against a name you already have — and the binding supplies only the key.
-  Hashing is per entry, so plain entries in the same file still resolve.
-  (Upstream OpenSSH defaults this off; Debian and Ubuntu ship it on.)
-- **User certificates** are not served; plain keys only. (A *host* whose key
-  is a certificate is bound and named like any other — see the security
-  model.)
-- Destination constraints (`ssh-add -h`) are not applicable: this agent
-  refuses key addition, and its key set comes from the vault.
-- **RSA**: SHA-1 (`ssh-rsa`) signature requests are refused; every OpenSSH
-  since 7.2 asks for `rsa-sha2-*`. Supported key types: ed25519, RSA,
-  ECDSA p256/p384.
-- The `socket` path must be absolute (SSH clients resolve `SSH_AUTH_SOCK`
-  from their own working directory), and macOS limits Unix socket paths to
-  ~104 bytes (`SUN_LEN`), so keep it short.
-- `ssh-agent-lib`'s own logging is capped at INFO even under
-  `RUST_LOG=debug`: its debug output Debug-formats whole requests, and an
-  `AddIdentity` request carries the client's private key. Routine refusals do
-  not reach it at all — this agent answers them itself, so a probe or a Deny
-  is never logged as a fault.
-- Each signature costs an `lpass show` (~100–500 ms against the local vault
-  cache). That is the price of the no-caching design.
-- Item lookups use the LastPass **item id**, not the name, so renames are
-  safe and duplicate names are ambiguity-free. If the vault item's key is
-  edited while the agent runs, the agent notices the public-key mismatch and
-  refuses to sign with it; the next refresh, or a restart, serves the new
-  key.
-- In auto-discovery mode, an SSH Key item added to the vault — or shared with
-  you — is served after the next refresh (see [Starting without the
-  vault](#starting-without-the-vault)). Pin `[[keys]]` if you want new vault
-  items to require an explicit opt-in instead.
-- **More than six keys can fail against a server.** `ssh` offers every
-  identity the agent has, in turn, and `sshd` refuses after `MaxAuthTries`
-  failed attempts — six by default — with *Too many authentication
-  failures*. So a host whose key is offered seventh or later is refused,
-  while one whose key comes up earlier works, and which is which depends on
-  the order the agent lists them in. Pin a few in `[[keys]]`, or tell `ssh`
-  which key a host takes with `IdentitiesOnly yes` and an `IdentityFile`
-  pointing at its public key in `ssh_config`. `doctor` says so when the set
-  is that large.
-- The vault is asked for the master password by the first signature that
-  needs it, and stays open to this agent until the next screen lock or
-  `master_password_idle_secs` of disuse — the lock bounds exposure, it does not
-  make each signature cost a password. A shell where you ran `lpass` yourself
-  keeps the vault open machine-wide for the hour `lpass` gives it; this agent
-  neither extends nor cuts that.
-- Auto-discovery costs one `lpass` call per vault item, eight at a time:
-  `lpass ls` reports names and ids but not the note type, so every item has to
-  be asked. A few hundred items are quick; a few thousand are most of a minute
-  on the first start, before the socket exists — later starts bind from what
-  that one wrote down and scan in the background. The agent logs how many it
-  is about to probe. **Pinning `[[keys]]` skips discovery entirely** and is
-  worth it on a large vault — `lastpass-ssh-agent search` prints the
-  snippets.
-- `tests/fixtures/` contains throwaway SSH keypairs used by the test suite
-  only. They protect nothing and must never be authorized anywhere.
-
-## Releasing
-
-Releases are automatic: **every push to `master` that passes the gate
-publishes one**, and nothing has to be tagged by hand. The next version comes
-from the date (`2026.810.0`, then `2026.810.1` for a second release the same
-day — so every build gets a unique number without anyone choosing it). Pushes
-to any other branch, such as `dev`, only run the tests.
-
-**Nothing is ever committed to release.** The version lives in the git tag and
-nowhere else: `[package] version` in `Cargo.toml` is a permanent `0.0.0`
-placeholder, and `build.rs` stamps the real one into the binary at build time.
-That is what keeps `master` and `dev` from drifting apart — there is no release
-commit on `master` for `dev` to be perpetually behind by.
-
-One push to `master` is one CI run, and the release is the tail of it:
-
-```
-ci.yml                          on: push, branches only
-├── resolve-release.yml         master → the next CalVer; anything else → ""
-├── checks.yml                  the gate, on every branch
-├── build-release.yml           the four targets, packaged and checksummed
-├── publish-release.yml         draft → assets → publish (this creates the tag)
-└── publish-homebrew-formula.yml
-```
-
-Whether a push releases is decided in one place, `resolve-release.yml`, and
-every job downstream keys off its output rather than testing the branch. The
-gate is a dependency of the build, so a release cannot start without it, and
-there is no way to trigger one by hand that skips it.
-
-The release is created as a draft, filled with the archives, and only then
-published — which is the moment GitHub creates the tag. A run that dies partway
-therefore leaves a discardable draft rather than a tag pointing at a release
-that was never finished, and because `resolve-release.yml` counts drafts too,
-the abandoned number is not handed out again.
-
-Before the draft is created, the publish job attests the archives with
-`actions/attest-build-provenance`: a signed statement, recorded by GitHub
-against each archive's digest, that this repository's workflow built it from
-this commit. That is what `gh attestation verify` checks at install time, and
-it is the one thing in the pipeline that a checksum cannot replace — the
-`.sha256` files are produced by the same job that produces the archives, so
-anything able to swap one can swap the other. The attestation is signed with
-a short-lived certificate issued to the workflow run itself (`id-token:
-write`), so there is no key to keep.
-
-`publish-homebrew-formula.yml` runs last, once the release is published: it
-generates the formula with `packaging/homebrew/generate-formula.sh` from the
-checksums attached to the release, and those URLs do not resolve while the
-release is still a draft.
-
-To publish to a tap, create a `homebrew-tap` repository and give the release
-a deploy key for it:
-
-```sh
-ssh-keygen -t ed25519 -N "" -C "lastpass-ssh-agent tap" -f tap-deploy-key
-```
-
-- public half → `homebrew-tap` → Settings → Deploy keys, with **Allow write
-  access** ticked
-- private half → this repository → Settings → Environments → **`release`** →
-  add secret `TAP_DEPLOY_KEY`, and set that environment's deployment branch
-  policy to `master`
-
-This is the pipeline's only credential — everything else runs on the built-in
-`GITHUB_TOKEN` and the run's own OIDC identity, and the tap needs a key of its
-own solely because it is a different repository, which that token cannot write
-to.
-
-A deploy key rather than a personal access token because it is bound to that
-one repository, belongs to no user account, and does not expire. An
-*environment* secret rather than a repository secret because anything able
-to write the tap can ship a formula to everyone who installs: repository
-secrets are readable from every branch, while the `release` environment can
-be restricted to `master`. GitHub creates the environment on first use, but
-the branch restriction only applies once you set it.
-
-Without the secret the formula is simply attached to each release instead.
-
-## Dependencies
-
-Updates come from [Renovate](https://docs.renovatebot.com); install the app
-on the repository and `renovate.json` governs it. Everything carrying a
-version is tracked as precisely as its own format allows:
-
-- **Crates** keep caret ranges in `Cargo.toml`, and `Cargo.lock` is
-  committed. Cargo's default range strategy resolves to `update-lockfile`,
-  so an in-range release changes only the lock file and the manifest stays
-  permissive. Those arrive grouped into one pull request rather than one per
-  crate — they are accepted on the strength of the gate, not read one by one
-  — while a major keeps a pull request of its own, since those are read. A
-  crate still on `0.x` counts as a major at every minor, as cargo's caret
-  does, and is never grouped.
-- **The rest of the locked tree** — the transitive crates with no manifest
-  entry of their own — is refreshed by `lockFileMaintenance`, weekly. Direct
-  dependencies are a small fraction of what actually gets compiled, and
-  without this nothing would ever move them.
-- **Actions are pinned to exact releases** (`actions/checkout@v7.0.1`, not
-  `@v7`), which is what makes a patch release show up as a pull request at
-  all; a floating major tag stays silent until the next major. Digests are
-  deliberately not pinned (`"pinDigests": false`) — an exact tag is specific
-  enough to track and stays readable.
-- **The stable toolchain is one version in three places**: `rust:<version>-slim`
-  in the Dockerfile, `dtolnay/rust-toolchain@<version>` in the workflows, and
-  `rust-version` in `Cargo.toml`. Renovate moves all three in a single pull
-  request (a regex manager in `renovate.json` reads the latter two against the
-  `rust` image tags), so the local gate and CI always run the same compiler, a
-  new release's lints arrive as a reviewed change rather than as a red build,
-  and the minimum version the crate claims is the one that is actually built.
-
-Two things are deliberately not tracked, because a version is the wrong
-thing to pin:
-
-- **`dtolnay/rust-toolchain@nightly`** is a branch reference, not a version.
-  It only runs the coverage build, and the point is to instrument with
-  whatever nightly is today.
-- **The `tool:` inputs to `taiki-e/install-action`** name `cargo-audit` and
-  `cargo-llvm-cov` without versions, matching how the dev container fetches
-  them. Pinning one side only would let CI and the container drift apart.
-
-Three packages are held back together: **`ssh-key`, `signature` and
-`rand_core`**, majors and minors off. One chain pins all of them —
-`ssh-agent-lib` depends on `ssh-key ^0.6`, which is built on `signature` 2 and
-`rand_core` 0.6. The latter two are declared directly here only to import the
-traits those crates implement and to guarantee the `getrandom` feature `OsRng`
-needs, so their versions are not ours to choose: bumping one alone puts two
-incompatible copies of a crate in one binary, and cargo either fails to resolve
-or compiles against the wrong traits. They lift together, once `ssh-agent-lib`
-ships on `ssh-key` 0.7+ — which is also what would retire the `rsa` advisory
-below, since `rsa` 0.10 arrives with the same wave.
-
-**`zbus` tracks `secret-service`** for the same kind of reason, on Linux only.
-`secret-service` is the passphrase store and depends on `zbus ^5`; `zbus` is
-declared directly on top of it purely to read one property off logind. Two zbus
-majors in one binary would each open a bus connection of their own, so the two
-entries move as a pair.
-
-Renovate targets `dev` (`"baseBranchPatterns"`), not `master`. That matters
-here: every merge to `master` publishes a release, so pointing it at `master`
-would ship a release per dependency bump. Updates instead accumulate on
-`dev` and go out when you promote it.
-
-Renovate only proposes upgrades, so it is silent about a vulnerability with
-no fixed version — the one case where you most want to know. `cargo audit`
-covers that gap from the other side: CI checks the locked tree against the
-[RustSec](https://rustsec.org) database, and a release cannot go out under
-an advisory nobody has looked at. Accepted advisories live in
-`.cargo/audit.toml`, each with the reasoning for accepting it; anything not
-listed there fails.
-
-One of them is **RUSTSEC-2023-0071**, a timing sidechannel in the private-key
-operation of `rsa` before 0.10. Signatures are made with `rsa` 0.10, which
-fixes it. The older release is still in the dependency tree, because `ssh-key`
-builds on it, and is reached only to verify an RSA host key's signature — a
-public-key operation with no secret for timing to reveal — so the advisory is
-accepted for as long as that dependency carries it.
-
-## Development
-
-The dev environment lives in Docker Compose, so the host needs Docker and
-nothing else — no local Rust toolchain, no cargo plugins:
-
-```sh
-docker compose run --rm check   # the full local gate (what CI enforces)
-docker compose run --rm test    # just the instrumented test suite
-docker compose run --rm audit   # cargo audit (fetches the advisory db)
-docker compose run --rm shell   # interactive shell in the dev image
-```
-
-The container runs unprivileged, because root bypasses the file permissions
-several tests assert on. The gate only reads the mounted checkout, so its ids
-need not match yours — on macOS they never do. If you do need them to line up,
-build with `DEV_UID=$(id -u) DEV_GID=$(id -g) docker compose build`, and
-`docker compose down -v` first if any service has already run: the cache
-volumes keep the ownership they were created with.
-
-The first run builds the dev image. Toolchains are baked in, so refresh them
-occasionally with `docker compose build --pull --no-cache` — `--pull` alone
-only re-fetches the base image, and when nightly or a cargo plugin advances
-without that tag moving, the cached layers keep older tooling than CI
-installs.
-
-If you work in a linked git worktree, export the commit so the `--version`
-stamp survives — `.git` there points at metadata outside the mount, which the
-container cannot follow:
-
-```sh
-export LASTPASS_SSH_AGENT_COMMIT=$(git rev-parse --short=12 HEAD)
-```
-
-The gate itself is `./scripts/check.sh` (which the `check` service runs),
-and CI enforces the same on every push: `cargo fmt --check`, `cargo clippy`
-with the pedantic and nursery groups and `-D warnings`, the archive and
-formula-generator checks, and the test suite on macOS and Linux
-(`./scripts/test.sh`). If you do have the toolchain installed, the scripts run
-directly on the host too.
-
-CI adds one check the gate does not: `cargo audit` (see
-[Dependencies](#dependencies)). It is deliberately not in `check.sh`, which
-stays offline and hermetic — its result depends on a database fetched over
-the network and changes without the code changing, so a local run could fail
-for reasons that have nothing to do with your edit. The `audit` compose
-service runs it on demand.
-
-Tests always run instrumented, so "the tests pass" means every test passed
-*and* every line and branch of production code was covered — anything less
-fails. That needs a nightly toolchain for branch instrumentation
-(`cargo +nightly llvm-cov --branch`).
-
-Test modules themselves and a handful of provably-unreachable error edges
-(e.g. `setrlimit(0,0)` failing) are excluded via
-`#[cfg_attr(coverage_nightly, coverage(off))]`, each with a comment
-justifying why it cannot be exercised.
+- [Security model](docs/security.md) — what is guaranteed, and what is not
+- [Configuration](docs/configuration.md) — every setting, and the reasoning
+  behind the ones that trade safety for convenience
+- [Running the agent](docs/running.md) — as a service, without the vault, and
+  from the `dev` branch
+- [Notes & limitations](docs/limitations.md)
+- [Maintaining](docs/maintaining.md) — releasing, dependencies, development

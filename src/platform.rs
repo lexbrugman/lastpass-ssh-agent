@@ -27,18 +27,37 @@ pub fn harden() -> Result<()> {
     Ok(())
 }
 
+/// Make the log file this process was started with owner-only, when it is a
+/// file and it is ours.
+///
+/// A service manager opens the log before the agent runs, under its own mask:
+/// `umask` above never applied to it, and the log names the keys and when
+/// each one signs. Anything else is left as it is — a terminal or a pipe has
+/// no mode to fix, and somebody else's file is not ours to change.
+///
+/// Best effort, and deliberately not a reason to refuse a start: a directory
+/// only its owner can enter is what keeps other users out of a log, and the
+/// Homebrew formula puts this one in such a directory.
+pub fn private_log(log: std::os::fd::BorrowedFd<'_>) {
+    use std::os::fd::AsRawFd as _;
+    // SAFETY: an all-zero `stat` is a valid one, and fstat writes only into
+    // it. Left zeroed by a failed call, it describes no regular file.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: as above; the descriptor is open for as long as it is borrowed.
+    unsafe { libc::fstat(log.as_raw_fd(), &raw mut stat) };
+    // SAFETY: geteuid cannot fail and touches no memory.
+    if stat.st_mode & libc::S_IFMT == libc::S_IFREG && stat.st_uid == unsafe { libc::geteuid() } {
+        // SAFETY: fchmod touches only the file behind a descriptor we hold.
+        unsafe { libc::fchmod(log.as_raw_fd(), 0o600) };
+    }
+}
+
 /// Lowering `RLIMIT_CORE` to 0/0 cannot fail (no EINVAL/EPERM case applies),
 /// and neither call in `deny_debuggers` can with these arguments, so the error
 /// edge is untestable and excluded from coverage.
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn harden_check(rc: libc::c_int, what: &str) -> Result<()> {
-    if rc == 0 {
-        return Ok(());
-    }
-    Err(Error::Harden(format!(
-        "{what}: {}",
-        std::io::Error::last_os_error()
-    )))
+    os_check(rc).map_err(|e| Error::Harden(format!("{what}: {e}")))
 }
 
 /// Not dumpable, which on Linux is also what closes `ptrace` and
@@ -93,7 +112,7 @@ pub fn unpin(ptr: *const u8, len: usize) {
 /// long the run is.
 const fn page_span(addr: usize, len: usize, page: usize) -> (usize, usize) {
     let start = addr - addr % page;
-    let end = (addr + len).div_ceil(page) * page;
+    let end = (addr + len).next_multiple_of(page);
     (start, end - start)
 }
 
@@ -107,11 +126,7 @@ fn page_size() -> usize {
 /// coverage, since a test cannot arrange that.
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn os_check(rc: libc::c_int) -> std::io::Result<()> {
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
+    (rc == 0).ok_or_else(std::io::Error::last_os_error)
 }
 
 /// Default directory for the agent socket. Must be private to the user;
@@ -154,6 +169,12 @@ fn socket_dir_from(runtime: Option<PathBuf>, home: Option<PathBuf>) -> Option<Pa
     }
 }
 
+/// The user this process acts as, which is who its files have to belong to.
+pub fn effective_uid() -> u32 {
+    // SAFETY: geteuid cannot fail and touches no memory.
+    unsafe { libc::geteuid() }
+}
+
 pub fn default_socket_path() -> Option<PathBuf> {
     default_socket_dir().map(|d| d.join("agent.sock"))
 }
@@ -167,9 +188,14 @@ pub struct SessionScreen;
 #[async_trait::async_trait]
 impl crate::vaultlock::ScreenLock for SessionScreen {
     async fn is_locked(&self) -> Option<bool> {
+        // Off the runtime thread: the call waits on the window server, and
+        // `vaultlock` can only give up on a reading that lets it.
         #[cfg(target_os = "macos")]
         {
-            session_dictionary_says_locked()
+            crate::apple::blocking(|| Ok(session_dictionary_says_locked()))
+                .await
+                .ok()
+                .flatten()
         }
         #[cfg(target_os = "linux")]
         {
@@ -180,6 +206,9 @@ impl crate::vaultlock::ScreenLock for SessionScreen {
 
 /// What `CGSessionCopyCurrentDictionary` says about the screen, if it says
 /// anything.
+///
+/// Excluded from coverage: which path it takes is the window server's to
+/// decide. A CI runner has no GUI session, and no test can lock the screen.
 #[cfg(target_os = "macos")]
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn session_dictionary_says_locked() -> Option<bool> {
@@ -188,10 +217,9 @@ fn session_dictionary_says_locked() -> Option<bool> {
     use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
     use core_foundation::string::CFString;
 
-    // SAFETY: the returned dictionary is owned by us (a Copy function), or null
-    // when there is no GUI session to describe — a launchd daemon, or ssh into
-    // this machine.
-    let session: CFDictionaryRef = unsafe { CGSessionCopyCurrentDictionary() };
+    // Owned by us (a Copy function), or null when there is no GUI session to
+    // describe — a launchd daemon, or ssh into this machine.
+    let session: CFDictionaryRef = CGSessionCopyCurrentDictionary();
     if session.is_null() {
         return None;
     }
@@ -202,17 +230,17 @@ fn session_dictionary_says_locked() -> Option<bool> {
 
     // Absent while unlocked rather than present-and-false, so a missing key is
     // an answer: not locked.
-    session
-        .find(CFString::from_static_string("CGSSessionScreenIsLocked"))
-        .map_or(Some(false), |locked| {
-            Some(locked.downcast::<CFBoolean>().is_some_and(Into::into))
-        })
+    Some(
+        session
+            .find(CFString::from_static_string("CGSSessionScreenIsLocked"))
+            .is_some_and(|locked| locked.downcast::<CFBoolean>().is_some_and(Into::into)),
+    )
 }
 
 #[cfg(target_os = "macos")]
 #[link(name = "CoreGraphics", kind = "framework")]
-extern "C" {
-    fn CGSessionCopyCurrentDictionary() -> core_foundation::dictionary::CFDictionaryRef;
+unsafe extern "C" {
+    safe fn CGSessionCopyCurrentDictionary() -> core_foundation::dictionary::CFDictionaryRef;
 }
 
 #[cfg(test)]
@@ -244,6 +272,43 @@ mod tests {
         // SAFETY: umask is process-global; read it by setting and restoring.
         let current = unsafe { libc::umask(0o077) };
         assert_eq!(current, 0o077);
+    }
+
+    fn mode_of(file: &std::fs::File) -> u32 {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.metadata().unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn a_log_file_of_ours_that_others_can_read_is_made_owner_only() {
+        use std::os::fd::AsFd as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        let log = tempfile::tempfile().unwrap();
+        log.set_permissions(std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        private_log(log.as_fd());
+        assert_eq!(mode_of(&log), 0o600);
+    }
+
+    #[test]
+    fn a_log_that_is_not_a_file_is_left_alone() {
+        use std::os::fd::AsFd as _;
+        let (reader, _writer) = std::io::pipe().unwrap();
+        private_log(reader.as_fd());
+    }
+
+    #[test]
+    fn a_log_file_belonging_to_another_user_is_left_alone() {
+        use std::os::fd::AsFd as _;
+        // SAFETY: geteuid cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipped: root owns the file this needs somebody else to own");
+            return;
+        }
+        let roots = std::fs::File::open("/etc/passwd").unwrap();
+        let before = mode_of(&roots);
+        private_log(roots.as_fd());
+        assert_eq!(mode_of(&roots), before);
     }
 
     #[test]

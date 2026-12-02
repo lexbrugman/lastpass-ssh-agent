@@ -62,7 +62,9 @@ fn secure_enclave_shim() {
         return;
     }
     if !cfg!(target_os = "macos") {
-        println!("cargo:warning=not on macOS: skipping the Swift Secure Enclave shim (this build can be type-checked but not linked)");
+        println!(
+            "cargo:warning=not on macOS: skipping the Swift Secure Enclave shim (this build can be type-checked but not linked)"
+        );
         return;
     }
 
@@ -138,7 +140,7 @@ fn secure_enclave_shim() {
 /// `/usr/bin/xcrun` rather than a bare `xcrun`, so nothing earlier on `PATH`
 /// can substitute a swiftc of its own into an object file that gets linked into
 /// the released binary. The idea is GoDaddy's `hardware-enclave`, which
-/// documents it as build-time trust; it costs nothing to copy.
+/// documents it as build-time trust.
 fn xcrun<const N: usize>(args: [&str; N]) -> String {
     let output = Command::new("/usr/bin/xcrun")
         .args(args)
@@ -190,12 +192,11 @@ fn stamp_input_files() -> Vec<String> {
     // On a branch checkout HEAD only holds `ref: refs/heads/<branch>` and
     // never changes as you commit, so the branch's own ref file has to be
     // watched too. It is a shared ref, hence the common directory.
-    if let Ok(head) = std::fs::read_to_string(format!("{git_dir}/HEAD")) {
-        if let Some(reference) = head.trim().strip_prefix("ref: ") {
-            if let Some(common) = git_common_dir() {
-                files.push(format!("{common}/{reference}"));
-            }
-        }
+    if let Ok(head) = std::fs::read_to_string(format!("{git_dir}/HEAD"))
+        && let Some(reference) = head.trim().strip_prefix("ref: ")
+        && let Some(common) = git_common_dir()
+    {
+        files.push(format!("{common}/{reference}"));
     }
     files
 }
@@ -218,8 +219,7 @@ fn git_common_dir() -> Option<String> {
 }
 
 /// The real git directory. In a linked worktree `.git` is a file holding a
-/// `gitdir:` pointer, so watching `.git/HEAD` blindly would watch nothing
-/// and leave the commit stamp frozen at whatever the first build saw.
+/// `gitdir:` pointer, so watching `.git/HEAD` blindly would watch nothing.
 fn git_dir() -> Option<String> {
     let meta = std::fs::metadata(".git").ok()?;
     if meta.is_dir() {

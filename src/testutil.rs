@@ -61,3 +61,58 @@ pub mod fixtures;
 pub fn osascript_stub(dir: &Path, body: &str) -> PathBuf {
     write_script(dir, "osascript", body)
 }
+
+/// Test doubles more than one module's tests need.
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod doubles {
+    use std::sync::{Arc, Mutex};
+
+    use zeroize::Zeroizing;
+
+    use crate::passphrase::{PassphrasePrompt, PassphraseRequest, PromptError};
+
+    /// Answers with a fixed secret, or refuses, and counts the asking.
+    pub struct FakePrompt {
+        answer: Option<&'static [u8]>,
+        asked: Mutex<usize>,
+    }
+
+    impl FakePrompt {
+        pub fn answering(secret: &'static [u8]) -> Arc<Self> {
+            Arc::new(Self {
+                answer: Some(secret),
+                asked: Mutex::new(0),
+            })
+        }
+
+        pub fn refusing() -> Arc<Self> {
+            Arc::new(Self {
+                answer: None,
+                asked: Mutex::new(0),
+            })
+        }
+
+        pub fn asked(&self) -> usize {
+            *self.asked.lock().unwrap()
+        }
+
+        pub fn was_asked(&self) -> bool {
+            self.asked() > 0
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl PassphrasePrompt for FakePrompt {
+        async fn prompt(
+            &self,
+            _request: &PassphraseRequest,
+        ) -> Result<Zeroizing<Vec<u8>>, PromptError> {
+            *self.asked.lock().unwrap() += 1;
+            self.answer.map_or_else(
+                || Err(PromptError::Cancelled),
+                |secret| Ok(Zeroizing::new(secret.to_vec())),
+            )
+        }
+    }
+}
+pub use doubles::FakePrompt;

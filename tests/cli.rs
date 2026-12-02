@@ -48,15 +48,14 @@ fn setup(lpass_body: &str, config_extra: &str) -> Setup {
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let lpass = fake_lpass(dir.path(), lpass_body);
     let config = dir.path().join("config.toml");
-    std::fs::write(
+    fixtures::write_config(
         &config,
         format!(
             "socket = \"{}/agent.sock\"\nlpass_path = \"{}\"\n{config_extra}",
             dir.path().display(),
             lpass.display()
         ),
-    )
-    .unwrap();
+    );
     Setup { dir, config }
 }
 
@@ -85,7 +84,7 @@ fn asking_setup(lpass_body: &str, config_extra: &str, answer: &str) -> Setup {
         std::fs::read_to_string(&s.config).unwrap(),
         toml::Value::String(script.display().to_string())
     );
-    std::fs::write(&s.config, config).unwrap();
+    fixtures::write_config(&s.config, config);
     s
 }
 
@@ -162,7 +161,7 @@ fn list_on_a_fresh_install_creates_the_socket_directory_and_writes_the_file() {
     let fresh = s.dir.path().join("fresh");
     let config = std::fs::read_to_string(&s.config).unwrap();
     let config = regex_replace_socket(&config, &format!("{}/agent.sock", fresh.display()));
-    std::fs::write(&s.config, config).unwrap();
+    fixtures::write_config(&s.config, config);
     assert!(!fresh.exists());
 
     let output = run(&s, &["list"]);
@@ -350,7 +349,7 @@ fn missing_path_variable_means_no_lpass() {
 fn missing_lpass_binary_is_a_clear_error() {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("config.toml");
-    std::fs::write(&config, "lpass_path = \"/nonexistent/lpass\"\n").unwrap();
+    fixtures::write_config(&config, "lpass_path = \"/nonexistent/lpass\"\n");
     let output = Command::new(env!("CARGO_BIN_EXE_lastpass-ssh-agent"))
         .arg("--config")
         .arg(&config)
@@ -461,7 +460,7 @@ fn doctor_reports_pinned_keys_and_socket_problems() {
         &format!("socket = \"{}/agent.sock\"", s.dir.path().display()),
         &format!("socket = \"{}/agent.sock\"", open_dir.display()),
     );
-    std::fs::write(&s.config, config).unwrap();
+    fixtures::write_config(&s.config, config);
 
     let output = run(&s, &["doctor"]);
     assert!(!output.status.success());
@@ -475,7 +474,7 @@ fn doctor_flags_binary_login_and_key_problems() {
     // bogus lpass binary
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("config.toml");
-    std::fs::write(&config, "lpass_path = \"/nonexistent/lpass\"\n").unwrap();
+    fixtures::write_config(&config, "lpass_path = \"/nonexistent/lpass\"\n");
     let output = Command::new(env!("CARGO_BIN_EXE_lastpass-ssh-agent"))
         .arg("--config")
         .arg(&config)
@@ -581,7 +580,7 @@ esac"#,
 #[test]
 fn doctor_with_broken_config_file() {
     let s = setup("exit 0", "");
-    std::fs::write(&s.config, "not = valid = toml").unwrap();
+    fixtures::write_config(&s.config, "not = valid = toml");
     let output = run(&s, &["doctor"]);
     assert!(!output.status.success());
     assert!(stdout(&output).contains("✗ config"));
@@ -618,7 +617,7 @@ fn doctor_rejects_socket_path_without_parent() {
     let s = setup(&healthy_vault_body_owned(), "");
     let config = std::fs::read_to_string(&s.config).unwrap();
     let config = regex_replace_socket(&config, "/");
-    std::fs::write(&s.config, config).unwrap();
+    fixtures::write_config(&s.config, config);
     let output = run(&s, &["doctor"]);
     assert!(!output.status.success());
     assert!(
@@ -686,42 +685,6 @@ fn doctor_test_confirm_modes() {
 }
 
 #[test]
-fn storing_a_master_password_needs_the_touchid_source() {
-    // Nothing to store without somewhere to put it, and saying so beats
-    // prompting for a secret that would then have nowhere to go.
-    let s = setup(&healthy_vault_body_owned(), "");
-    let output = run(&s, &["store-master-password"]);
-    assert!(!output.status.success());
-    assert!(
-        stderr(&output).contains("master_password = \"touchid\""),
-        "{}",
-        stderr(&output)
-    );
-}
-
-#[test]
-fn both_master_password_commands_are_listed_in_help() {
-    let s = setup(&healthy_vault_body_owned(), "");
-    let help = stdout(&run(&s, &["--help"]));
-    assert!(help.contains("store-master-password"), "{help}");
-    assert!(help.contains("forget-master-password"), "{help}");
-}
-
-#[test]
-fn forgetting_a_master_password_that_was_never_kept_is_fine() {
-    // Nothing stored here — and off macOS nowhere to store — is the state the
-    // command leaves behind, so it is a success either way.
-    let s = setup(&healthy_vault_body_owned(), "");
-    let output = run(&s, &["forget-master-password"]);
-    assert!(output.status.success(), "{}", stderr(&output));
-    assert!(
-        stderr(&output).contains("no master password is kept"),
-        "{}",
-        stderr(&output)
-    );
-}
-
-#[test]
 fn start_refuses_when_logged_out() {
     let s = asking_setup(NO_KEY, "", "echo anything");
     let output = run(&s, &["start"]);
@@ -751,16 +714,13 @@ fn start_refuses_with_no_ssh_keys_in_vault() {
 }
 
 #[test]
-#[expect(
-    clippy::collection_is_never_read,
-    reason = "the Vec exists to hold fds open"
-)]
-fn start_exits_with_error_when_accept_fails() {
+fn start_outlives_a_socket_it_cannot_accept_from() {
     // Exhaust the agent's file-descriptor table: the accept loop then hits
-    // EMFILE and `start` must exit nonzero rather than spin forever.
-    // Connections are held open so their fds stay occupied.
+    // EMFILE. Whoever holds those connections must not be able to end the
+    // agent that way — it waits, and serves again once they let go.
     let s = setup(&healthy_vault_body_owned(), "confirm = \"off\"\n");
     let socket = s.dir.path().join("agent.sock");
+    let log_path = s.dir.path().join("stderr.log");
     let mut child = Command::new("/bin/sh")
         .arg("-c")
         .arg(format!(
@@ -769,8 +729,10 @@ fn start_exits_with_error_when_accept_fails() {
             s.config.display()
         ))
         .env("HOME", s.dir.path())
+        // debug, for the line that says a second attempt failed as well
+        .env("RUST_LOG", "debug")
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::fs::File::create(&log_path).unwrap())
         .spawn()
         .unwrap();
 
@@ -783,26 +745,42 @@ fn start_exits_with_error_when_accept_fails() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
 
-    // Keep opening connections until the agent dies. Machine load only
-    // changes how many attempts that takes, never the outcome, so the loop
-    // is bounded by a generous wall-clock deadline instead of a fixed count.
-    let mut held = Vec::new();
-    let mut status = None;
-    while std::time::Instant::now() < deadline {
-        if let Some(exited) = child.try_wait().unwrap() {
-            status = Some(exited);
-            break;
-        }
-        if let Ok(stream) = std::os::unix::net::UnixStream::connect(&socket) {
-            held.push(stream);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+    // More connections than the agent has descriptors for. Connecting
+    // succeeds regardless — the kernel queues what is not accepted — so the
+    // agent's own word is what says it has met the shortage, and met it
+    // again on trying once more.
+    let held: Vec<_> = (0..40)
+        .map(|_| std::os::unix::net::UnixStream::connect(&socket).unwrap())
+        .collect();
+    while !std::fs::read_to_string(&log_path)
+        .unwrap()
+        .contains("still cannot accept an agent connection")
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the agent never reported running out of descriptors"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
+    assert_eq!(
+        child.try_wait().unwrap(),
+        None,
+        "a socket that cannot be accepted from must not end the agent"
+    );
 
-    let Some(status) = status else {
-        child.kill().unwrap();
-        child.wait().unwrap();
-        panic!("agent did not exit after fd exhaustion");
-    };
-    assert!(!status.success(), "accept failure must be fatal");
+    // ...and once they are gone, a new client is answered: SSH_AGENTC_REQUEST_
+    // IDENTITIES, and the first byte after the length is the answer's type.
+    drop(held);
+    let mut client = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+    client
+        .set_read_timeout(Some(std::time::Duration::from_secs(20)))
+        .unwrap();
+    std::io::Write::write_all(&mut client, &[0, 0, 0, 1, 11]).unwrap();
+    let mut answer = [0; 5];
+    std::io::Read::read_exact(&mut client, &mut answer).unwrap();
+    assert_eq!(answer[4], 12, "SSH_AGENT_IDENTITIES_ANSWER");
+
+    // SAFETY: signaling the child we spawned.
+    unsafe { libc::kill(child.id().cast_signed(), libc::SIGTERM) };
+    child.wait().unwrap();
 }

@@ -1,8 +1,8 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use ssh_key::public::KeyData;
 use ssh_key::PublicKey;
+use ssh_key::public::KeyData;
 
 use crate::config::{Config, KeyConfig, PassphraseFallback};
 use crate::error::{Error, Result};
@@ -25,11 +25,17 @@ pub enum KeyIssue {
     #[error("this agent cannot sign with {0} keys")]
     Unsupported(String),
 
-    // Rendered by `start` as its own fatal error and by `doctor` as a
-    // finding, so it states the problem and the remedy without predicting
-    // what either command will do. The remedy has to fit both modes: with
-    // [[keys]] pinned the user drops one entry, and under auto-discovery
-    // there is no config listing them to remove from in the first place.
+    #[error(
+        "RSA key of {bits} bits — wider than the {} this agent signs with",
+        crate::signing::MAX_RSA_BITS
+    )]
+    TooWide { bits: usize },
+
+    // Rendered by `start` as a fatal error and by `doctor` as a finding, so
+    // it states the problem and the remedy without predicting what either
+    // command will do. The remedy has to fit both modes:
+    // with [[keys]] pinned the user drops one entry, and under
+    // auto-discovery there is no entry to drop.
     #[error(
         "same public key as item {other_item} — signing would be ambiguous; \
          keep one and pin it with [[keys]]"
@@ -71,14 +77,13 @@ impl KeyEntry {
     }
 }
 
-/// Public-key blob -> `LastPass` item mapping, built once at startup.
+/// Public-key blob -> `LastPass` item mapping. Never changed once built:
+/// `Served` swaps in a new one.
 #[derive(Debug)]
 pub struct KeyStore {
     entries: Vec<KeyEntry>,
-    /// Whether the vault answered for every item it was asked about. Its
-    /// verdicts — nothing there, nothing this agent can serve — are answers;
-    /// an item it could not be asked about is not, and a set missing one is
-    /// served but never written down, see `remember_if_complete`.
+    /// Whether the vault answered for every item it was asked about;
+    /// `is_verdict` says what counts as an answer.
     complete: bool,
 }
 
@@ -190,10 +195,15 @@ fn accept(raw: &[u8]) -> Result<PublicKey, KeyIssue> {
     let text = String::from_utf8_lossy(raw);
     let public =
         PublicKey::from_openssh(text.trim()).map_err(|e| KeyIssue::Malformed(e.to_string()))?;
-    if crate::signing::can_sign(&public.algorithm()) {
-        Ok(public)
-    } else {
-        Err(KeyIssue::Unsupported(public.algorithm().to_string()))
+    if !crate::signing::can_sign(&public.algorithm()) {
+        return Err(KeyIssue::Unsupported(public.algorithm().to_string()));
+    }
+    match crate::signing::rsa_bits(public.key_data()) {
+        Some(0) => Err(KeyIssue::Malformed(
+            "the RSA modulus is not a positive number".into(),
+        )),
+        Some(bits) if bits > crate::signing::MAX_RSA_BITS => Err(KeyIssue::TooWide { bits }),
+        _ => Ok(public),
     }
 }
 
@@ -231,13 +241,14 @@ const fn is_verdict(issue: &KeyIssue) -> bool {
         KeyIssue::Empty
             | KeyIssue::Malformed(_)
             | KeyIssue::Unsupported(_)
+            | KeyIssue::TooWide { .. }
             | KeyIssue::Fetch(LpassError::ItemNotFound(_) | LpassError::FieldNotFound { .. })
     )
 }
 
 /// The usable entries of a scan, and whether the vault answered for every
-/// item. Two outcomes end the scan instead: two items with the same public key,
-/// which would make signing ambiguous, and a vault found shut partway — not a
+/// item. Two outcomes end the scan instead: two items with the same public
+/// key, which `unique` refuses, and a vault found shut partway — not a
 /// fact about one item, and carrying on past it would serve a set quietly
 /// missing a key that a later fetch, reopening the vault, would have had.
 fn gather(inspections: Vec<KeyInspection>) -> Result<(Vec<KeyEntry>, bool)> {
@@ -387,8 +398,6 @@ impl KeyStore {
     /// locked: this is a start or a listing, and the first call that needs the
     /// vault is the one to ask. Items that fail to load are skipped with a
     /// warning — better some keys than none — and an empty result is an error.
-    /// Whether the vault answered for every item is kept, since a set it did
-    /// not is served but not written down.
     pub async fn load(
         client: &dyn LpassClient,
         keys: &[KeyConfig],
@@ -419,6 +428,17 @@ impl KeyStore {
         let (entries, complete) =
             match gather(inspect_keys(client, keys, config, Access::Scanning).await) {
                 Ok(gathered) => gathered,
+                // A shut vault is routine here and opens again by itself. Two
+                // items with one key do not come apart by themselves: every
+                // scan fails the same way until someone acts, and meanwhile
+                // the served set is as old as the last scan that worked.
+                Err(e @ Error::ConfigInvalid(_)) => {
+                    tracing::warn!(
+                        "the identities cannot be refreshed, and stay as they were last read \
+                         until this is put right: {e}"
+                    );
+                    return None;
+                }
                 Err(e) => {
                     tracing::debug!(
                         "keeping the served set as it is, this scan cannot replace it: {e}"
@@ -540,6 +560,70 @@ mod tests {
         assert_eq!(store.entries().next().unwrap().item_id, "2");
     }
 
+    /// An RSA public key whose modulus is `top` followed by 2048 bytes, as a
+    /// vault field: 16384 bits plus however many `top` has.
+    fn rsa_public_over_the_cap_by(top: &[u8]) -> String {
+        let modulus = [top, &[0xff; 2048]].concat();
+        let key = ssh_key::public::RsaPublicKey {
+            e: ssh_key::Mpint::from_positive_bytes(&[1, 0, 1]).unwrap(),
+            n: ssh_key::Mpint::from_positive_bytes(&modulus).unwrap(),
+        };
+        PublicKey::from(KeyData::Rsa(key)).to_openssh().unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_rsa_key_wider_than_the_cap_is_not_advertised() {
+        // one bit past 16384: signing with it would hold every other request
+        // for as long as whoever wrote the item chose
+        let client = MockLpass::logged_in()
+            .with_field(
+                "1",
+                "Public Key",
+                rsa_public_over_the_cap_by(&[1]).as_bytes(),
+            )
+            .with_ed25519_public("2");
+        let config = config("[[keys]]\nid = \"1\"\n[[keys]]\nid = \"2\"");
+        let store = KeyStore::load(&client, &config.keys, &config)
+            .await
+            .unwrap();
+        assert_eq!(store.len(), 1);
+        assert_eq!(store.entries().next().unwrap().item_id, "2");
+    }
+
+    #[tokio::test]
+    async fn an_rsa_key_with_a_negative_modulus_is_not_advertised() {
+        // An mpint whose top bit is set is negative. Such a key parses, and
+        // signing would only refuse it after it had been offered and fetched.
+        let key = ssh_key::public::RsaPublicKey {
+            e: ssh_key::Mpint::from_positive_bytes(&[1, 0, 1]).unwrap(),
+            n: ssh_key::Mpint::from_bytes(&[0x80; 256]).unwrap(),
+        };
+        let negative = PublicKey::from(KeyData::Rsa(key)).to_openssh().unwrap();
+        let client = MockLpass::logged_in()
+            .with_field("1", "Public Key", negative.as_bytes())
+            .with_ed25519_public("2");
+        let config = config("[[keys]]\nid = \"1\"\n[[keys]]\nid = \"2\"");
+        let store = KeyStore::load(&client, &config.keys, &config)
+            .await
+            .unwrap();
+        assert_eq!(store.len(), 1);
+        assert_eq!(store.entries().next().unwrap().item_id, "2");
+    }
+
+    #[tokio::test]
+    async fn an_rsa_key_exactly_at_the_cap_is_served() {
+        let client = MockLpass::logged_in().with_field(
+            "1",
+            "Public Key",
+            rsa_public_over_the_cap_by(&[]).as_bytes(),
+        );
+        let config = config("[[keys]]\nid = \"1\"");
+        let store = KeyStore::load(&client, &config.keys, &config)
+            .await
+            .unwrap();
+        assert_eq!(store.len(), 1);
+    }
+
     #[tokio::test]
     async fn garbage_public_key_is_skipped() {
         let client = MockLpass::logged_in()
@@ -572,9 +656,11 @@ mod tests {
     async fn zero_usable_keys_is_an_error() {
         let client = MockLpass::logged_in().with_broken_item("1");
         let config = config("[[keys]]\nid = \"1\"");
-        assert!(KeyStore::load(&client, &config.keys, &config)
-            .await
-            .is_err());
+        assert!(
+            KeyStore::load(&client, &config.keys, &config)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -641,17 +727,21 @@ mod tests {
             .with_ed25519_public("1")
             .with_broken_item("2");
         let both = config("[[keys]]\nid = \"1\"\n[[keys]]\nid = \"2\"");
-        assert!(KeyStore::load_complete(&client, &both.keys, &both)
-            .await
-            .is_none());
+        assert!(
+            KeyStore::load_complete(&client, &both.keys, &both)
+                .await
+                .is_none()
+        );
 
         let shut = MockLpass::logged_in()
             .with_ed25519_public("1")
             .with_logged_out_field("1", "Public Key");
         let one = config("[[keys]]\nid = \"1\"");
-        assert!(KeyStore::load_complete(&shut, &one.keys, &one)
-            .await
-            .is_none());
+        assert!(
+            KeyStore::load_complete(&shut, &one.keys, &one)
+                .await
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -660,9 +750,11 @@ mod tests {
             .with_ed25519_public("1")
             .with_ed25519_public("2");
         let config = config("[[keys]]\nid = \"1\"\n[[keys]]\nid = \"2\"");
-        assert!(KeyStore::load_complete(&client, &config.keys, &config)
-            .await
-            .is_none());
+        assert!(
+            KeyStore::load_complete(&client, &config.keys, &config)
+                .await
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -681,9 +773,11 @@ mod tests {
         // and a scan that serves nothing at all is not one to replace a set with
         let none = MockLpass::logged_in().with_field("1", "Public Key", b"not a key");
         let one = config("[[keys]]\nid = \"1\"");
-        assert!(KeyStore::load_complete(&none, &one.keys, &one)
-            .await
-            .is_none());
+        assert!(
+            KeyStore::load_complete(&none, &one.keys, &one)
+                .await
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -843,11 +937,13 @@ mod tests {
         KeyStore::load(&client, &config.keys, &config)
             .await
             .unwrap();
-        assert!(client
-            .fetch_log
-            .lock()
-            .unwrap()
-            .iter()
-            .all(|(_, field, _)| field == "Public Key"));
+        assert!(
+            client
+                .fetch_log
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(_, field, _)| field == "Public Key")
+        );
     }
 }

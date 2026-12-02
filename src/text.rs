@@ -5,7 +5,7 @@
 /// around it in a confirmation prompt, an `ssh-add -l` listing, or a log
 /// line.
 ///
-/// Two classes are escaped:
+/// Three classes are escaped:
 ///
 /// - Control characters — the Unicode `Cc` category, so C0, DEL and C1
 ///   alike. These drive the terminal.
@@ -16,11 +16,13 @@
 ///   the zero-width characters hide text outright. A dialog is exactly the
 ///   surface where that matters, since the whole point is that the user
 ///   reads it.
+/// - The line and paragraph separators (see `breaks_a_line`), which are
+///   neither of the above and still start a new line in a dialog.
 pub fn escape_for_display(text: &str) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
-        if !c.is_control() && !is_invisible(c) {
+        if !c.is_control() && !is_invisible(c) && !breaks_a_line(c) {
             out.push(c);
             continue;
         }
@@ -37,22 +39,49 @@ pub fn escape_for_display(text: &str) -> String {
     out
 }
 
-/// The most of one untrusted string a prompt shows. A dialog has a fixed
-/// height and clips at the bottom, so a key name long enough pushes the lines
-/// that say who is asking and for which host off it. Far more than any name
-/// needs; the log keeps the whole text.
+/// The most of one untrusted string a prompt shows. A dialog grows only so
+/// tall and scrolls past that, so a key name long enough pushes the lines
+/// that say who is asking and for which host out of sight until someone
+/// scrolls for them. Far more than any name needs; the log keeps the whole
+/// text.
 pub const MAX_DISPLAY_CHARS: usize = 200;
 
 /// `escape_for_display`, cut to `MAX_DISPLAY_CHARS` with a marker saying how
 /// much was left out. Measured after escaping, so the escapes themselves
 /// cannot carry the text past the bound.
 pub fn display_bounded(text: &str) -> String {
-    let escaped = escape_for_display(text);
-    let Some((cut, _)) = escaped.char_indices().nth(MAX_DISPLAY_CHARS) else {
-        return escaped;
+    bounded(&escape_for_display(text), MAX_DISPLAY_CHARS)
+}
+
+/// Text that is escaped already, cut to `max` characters with a marker saying
+/// how much was left out — so a cut is something the reader can see, where
+/// text scrolled out of a dialog's view gives no sign of being there.
+pub fn bounded(escaped: &str, max: usize) -> String {
+    let Some((cut, _)) = escaped.char_indices().nth(max) else {
+        return escaped.to_string();
     };
     let omitted = escaped[cut..].chars().count();
     format!("{}… [{omitted} more]", &escaped[..cut])
+}
+
+/// Strip the single line ending a subprocess adds when printing a value. Never
+/// more than one: a secret may legitimately end in whitespace.
+pub fn strip_line_ending(bytes: &mut Vec<u8>) {
+    if bytes.last() == Some(&b'\n') {
+        bytes.pop();
+        if bytes.last() == Some(&b'\r') {
+            bytes.pop();
+        }
+    }
+}
+
+/// What a subprocess said on stderr, ready for a log line: untrusted text, so
+/// escaped, and cut to a length a log line can carry.
+pub fn diagnostics_for_display(diagnostics: &[u8]) -> String {
+    escape_for_display(String::from_utf8_lossy(diagnostics).trim())
+        .chars()
+        .take(300)
+        .collect()
 }
 
 /// Characters that render as nothing, as inclusive codepoint ranges.
@@ -107,10 +136,32 @@ fn is_invisible(c: char) -> bool {
         .any(|&(start, end)| (start..=end).contains(&code))
 }
 
+/// LINE SEPARATOR and PARAGRAPH SEPARATOR. Not controls, and not invisible
+/// formatting either, so `INVISIBLE_RANGES` stays the standard's set — but a
+/// dialog breaks the line on them exactly as on a newline, and a name that
+/// can start a line can forge one of the prompt's own.
+const fn breaks_a_line(c: char) -> bool {
+    matches!(c, '\u{2028}' | '\u{2029}')
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exactly_one_line_ending_is_stripped() {
+        let strip = |bytes: &[u8]| {
+            let mut bytes = bytes.to_vec();
+            strip_line_ending(&mut bytes);
+            bytes
+        };
+        assert_eq!(strip(b"secret\n"), b"secret");
+        assert_eq!(strip(b"secret\r\n"), b"secret");
+        assert_eq!(strip(b"secret\n\n"), b"secret\n");
+        assert_eq!(strip(b"secret"), b"secret");
+        assert_eq!(strip(b"secret\r"), b"secret\r");
+    }
 
     #[test]
     fn long_text_is_cut_with_a_count_of_what_was_left_out() {
@@ -159,6 +210,15 @@ mod tests {
             let escaped = escape_for_display(&c.to_string());
             assert!(escaped.starts_with("\\u{"), "{c:?} -> {escaped}");
         }
+    }
+
+    #[test]
+    fn line_and_paragraph_separators_cannot_forge_a_line() {
+        assert_eq!(
+            escape_for_display("key\u{2028}Requested by: ssh"),
+            "key\\u{2028}Requested by: ssh"
+        );
+        assert_eq!(escape_for_display("a\u{2029}b"), "a\\u{2029}b");
     }
 
     #[test]

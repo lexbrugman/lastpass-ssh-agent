@@ -6,19 +6,18 @@ use clap::{Parser, Subcommand};
 /// calendar-based, so it says how old a build is on sight; the commit pins
 /// exactly which build it is.
 ///
-/// Both come from `build.rs`, not from `CARGO_PKG_VERSION`: the released
-/// version lives in the release that publishes it and is never committed, so
-/// the manifest holds a placeholder that would be a lie to print.
+/// Both come from `build.rs`, never from `CARGO_PKG_VERSION`, which is a
+/// placeholder; `build.rs` says why.
 fn version() -> &'static str {
-    static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    VERSION.get_or_init(|| {
+    static VERSION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         format!(
             "{} ({}, commit {})",
             env!("LASTPASS_SSH_AGENT_VERSION"),
             release_date(env!("LASTPASS_SSH_AGENT_VERSION")),
             env!("LASTPASS_SSH_AGENT_COMMIT"),
         )
-    })
+    });
+    &VERSION
 }
 
 /// Expand the calendar version back into a readable date. Anything that is
@@ -93,18 +92,6 @@ pub enum Command {
         /// Substring to match against item names; omit to list all SSH Key items
         query: Option<String>,
     },
-    /// Keep your `LastPass` master password behind Touch ID
-    ///
-    /// Locks the vault, asks once, checks that the password opens it, and keeps
-    /// it only if it does — encrypted to a key held in the Secure Enclave.
-    /// Needs `master_password = "touchid"`. macOS only.
-    StoreMasterPassword,
-    /// Remove the master password kept behind Touch ID
-    ///
-    /// The next time the vault needs opening you are asked instead. Run this
-    /// before switching `master_password` back to "prompt", so nothing stays
-    /// at rest that the config does not name.
-    ForgetMasterPassword,
 }
 
 #[cfg(test)]

@@ -82,8 +82,8 @@ The code already works this way, and these are the patterns to copy:
 - `enclave` is the same idea taken as far as it goes, because the thing behind
   the `cfg` there is not even Rust. The Swift shim returns the stage a call
   stopped at and the system's own error code, and nothing else; which stage
-  means "ask again", which means "seed again" and which is a fault, along with
-  the format the key blob is written in, are all decided in `enclave.rs` and
+  means "ask again", which means the sealed copy is lost and which is a fault,
+  along with when that copy is kept or dropped, are all decided in `enclave.rs` and
   tested on Linux as well as macOS. `master/enclave.rs` is three foreign calls
   and no judgement.
 
@@ -182,10 +182,15 @@ Private keys and passphrases follow the same discipline.
 - Secret entry does not. A prompt that fails must report *why* — cancelled,
   unavailable, too long — because treating a failure as an empty answer would
   turn "something broke" into a signature attempt with the wrong passphrase.
-- Only one interaction happens at a time, and the whole of one signing request
-  holds that gate. Two prompts on one terminal would let the answer meant for
-  one be read by the other, and a passphrase typed into a yes/no confirmer
-  would land in memory nothing wipes.
+- Only one interaction happens at a time: a signing request takes that gate at
+  the first prompt it shows and holds it to its end. Two prompts on one
+  terminal would let the answer meant for one be read by the other, and a
+  passphrase typed into a yes/no confirmer would land in memory nothing wipes.
+  A request that shows nothing never takes the gate and runs alongside the
+  others — so nothing may rest on requests arriving one at a time. What a
+  prompt changes for every request, such as an ask for the master password
+  ending remembered approvals, has to take effect when the prompt goes up, not
+  when the request showing it is done.
 - Text from the vault or from a requesting process is untrusted. Pass it
   through `escape_for_display` before it reaches a terminal or a dialog: raw
   control characters can redraw a prompt and a bidi override can reverse which
@@ -211,6 +216,9 @@ pins. Only an empty field reaches `passphrase_fallback`.
   something else.
 - Validate at load, so a bad config fails at startup instead of at the first
   signature.
+- The file is refused unless it is the user's or root's and nobody else can
+  write it. It names what the agent runs, so whoever can write it runs
+  programs as the user.
 - Per-key overrides mirror the global setting's shape. Note the two differ in
   kind: `confirm` treats the global as a ceiling (global `off` wins over a
   per-key `true`), while `passphrase_fallback` is a plain replacement, because
@@ -280,6 +288,11 @@ Four invariants hold it together, and each is load-bearing:
   `<hash> *<name>` checksum beside each. Both live in `packaging/archive.sh`
   with `test-archive.sh` in the gate, rather than in workflow steps that only
   ever run during a release.
+- **What is published is selected by name, never by pattern.** Any job in a
+  run can upload an artifact, so `packaging/verify-dist.sh` accepts exactly
+  one artifact per built target, each holding its archive and a checksum that
+  names it, and only what it lays out is attested and released. It is in the
+  gate (`test-verify-dist.sh`) for the same reason the archive is.
 
 The one credential is `TAP_DEPLOY_KEY`, and only because the tap is a different
 repository — `GITHUB_TOKEN` cannot write to one. Without it a release still

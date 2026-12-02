@@ -38,9 +38,11 @@ pub struct RememberedKey {
 /// fails to decode rather than being cut to a length that happens to parse.
 const MAX_BYTES: usize = 1024 * 1024;
 
-/// Beside the socket; see `files::beside`.
+/// Named after the socket: the socket path is the one thing every part of a
+/// running agent already agrees on, so nothing else has to be configured to
+/// keep the agent's files together.
 pub fn path_for(socket: &Path) -> PathBuf {
-    crate::files::beside(socket, ".identities")
+    socket.with_added_extension("identities")
 }
 
 /// What the last start wrote down, or `None` when nothing is there yet.
@@ -76,9 +78,7 @@ pub fn load(path: &Path) -> Result<Option<Remembered>> {
     };
     match decoded {
         Ok(remembered) => Ok(Some(remembered)),
-        // Nothing recoverable is in a file that will not decode, and the next
-        // successful scan replaces it — so it reads as absent rather than
-        // stopping a start over a file nobody needs.
+        // Absent, not an error: the module's second rule.
         Err(why) => {
             tracing::warn!(path = %path.display(),
                 "ignoring the remembered identities, which will not decode ({why})");
@@ -92,15 +92,6 @@ pub fn load(path: &Path) -> Result<Option<Remembered>> {
 pub fn save(path: &Path, remembered: &Remembered) -> Result<()> {
     let text = toml::to_string(remembered).map_err(cannot_encode)?;
     crate::files::write_private(path, text.as_bytes(), 0o600)
-}
-
-/// Discard them. Already gone is the state this asks for, so that is success.
-pub fn remove(path: &Path) -> Result<()> {
-    match std::fs::remove_file(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e.into()),
-        Ok(()) => Ok(()),
-    }
 }
 
 /// Write them down if that can be done, and say so if not. For the callers that
@@ -274,26 +265,6 @@ mod tests {
         save(&path, &sample()).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
         assert!(load(&path).is_err());
-    }
-
-    #[test]
-    fn discarding_removes_the_file_and_is_content_with_it_already_gone() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("identities");
-        save(&path, &sample()).unwrap();
-        remove(&path).unwrap();
-        assert_eq!(load(&path).unwrap(), None);
-        remove(&path).unwrap();
-    }
-
-    #[test]
-    fn a_discard_that_cannot_happen_is_reported() {
-        // A directory in its place: not something this writes, but the error
-        // must travel rather than read as "already gone".
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("identities");
-        std::fs::create_dir(&path).unwrap();
-        assert!(remove(&path).is_err());
     }
 
     #[test]

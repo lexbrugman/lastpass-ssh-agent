@@ -1,14 +1,22 @@
-//! The two file operations this agent does to its own directory.
+//! The file operations this agent does to its own directory.
 //!
-//! Both are written once here rather than in each caller, because both have a
+//! Written once here rather than in each caller, because two of them have a
 //! detail that is easy to leave out and invisible when you do: a write that is
 //! not atomic can be read half-finished, and an open that trusts a path can
-//! block forever on something that is not a file. Neither shows up in testing;
-//! both show up when something else is already going wrong.
+//! block forever on something that is not a file.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::error::Result;
+
+/// Remove `path`. Already gone is the state this asks for, so that is success.
+pub fn remove_if_present(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+        Ok(()) => Ok(()),
+    }
+}
 
 /// Write `contents` to `path`, at `mode`, without the name ever holding a
 /// half-written file.
@@ -26,22 +34,11 @@ use crate::error::Result;
 /// world-readable even for an instant, and once afterwards, because a staging
 /// file left behind by an earlier crash is reopened rather than created and
 /// keeps whatever mode it already had.
-/// A file of the agent's own, named after its socket: the socket path is the
-/// one thing every part of a running agent already agrees on, so nothing else
-/// has to be configured to keep them together.
-pub fn beside(socket: &Path, suffix: &str) -> PathBuf {
-    let mut name = socket.as_os_str().to_os_string();
-    name.push(suffix);
-    PathBuf::from(name)
-}
-
 pub fn write_private(path: &Path, contents: &[u8], mode: u32) -> Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 
-    let mut staging = path.as_os_str().to_os_string();
-    staging.push(format!(".{}", std::process::id()));
-    let staging = PathBuf::from(staging);
+    let staging = path.with_added_extension(std::process::id().to_string());
 
     // Never through a symlink: the staging name is predictable, and one planted
     // there would have the contents written wherever it points.
@@ -67,20 +64,17 @@ pub fn write_private(path: &Path, contents: &[u8], mode: u32) -> Result<()> {
 /// meaning for.
 ///
 /// The type is checked on the open file rather than on the path, and the open
-/// itself is non-blocking. Both matter. A FIFO opened for reading waits for a
-/// writer that may never come, and every caller here is a process that exists to
-/// do one thing, so one would hang that process outright with nothing left
-/// running to say why. Checking the path first and opening second leaves a
-/// window in which the answer can change between the two.
-/// `knownhosts::read_small` guards its own read the same way, and for the same
-/// reason.
+/// itself is non-blocking. A FIFO opened for reading waits for a writer that
+/// may never come, which would hang the whole process with nothing left
+/// running to say why; and checking the path first leaves a window in which
+/// the answer can change before the open. `knownhosts::read_small` guards its
+/// own read the same way.
 ///
-/// A symlink is refused outright, which is why `O_NOFOLLOW` is here as well.
-/// These are files the agent writes into its own directory, so a link at one of
-/// those names was put there by something else — and following it would let
-/// that something else choose which file the agent reads, quietly, while every
-/// regular-file check still passed. `knownhosts` is deliberately not read this
-/// way: a symlinked `known_hosts` is an ordinary thing for a person to have.
+/// A symlink is refused outright, hence `O_NOFOLLOW`. These are files the
+/// agent writes into its own directory, so a link at one of those names was
+/// put there by something else, which would then choose what the agent reads
+/// while every regular-file check still passed. `knownhosts` is deliberately
+/// not read this way: a symlinked `known_hosts` is an ordinary thing to have.
 pub fn open_regular(path: &Path) -> Result<Option<std::fs::File>> {
     use std::os::unix::fs::OpenOptionsExt as _;
 
@@ -109,12 +103,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_file_beside_the_socket_takes_its_name_and_a_suffix() {
-        assert_eq!(
-            beside(Path::new("/run/user/1000/agent.sock"), ".identities"),
-            PathBuf::from("/run/user/1000/agent.sock.identities")
-        );
+    fn removing_deletes_the_file_and_is_content_with_it_already_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("removed");
+        std::fs::write(&path, b"contents").unwrap();
+        remove_if_present(&path).unwrap();
+        assert!(!path.exists());
+        remove_if_present(&path).unwrap();
     }
+
+    #[test]
+    fn a_removal_that_cannot_happen_is_reported() {
+        // A directory in its place: the error must travel rather than read as
+        // "already gone".
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("removed");
+        std::fs::create_dir(&path).unwrap();
+        assert!(remove_if_present(&path).is_err());
+    }
+
     use std::io::Read as _;
     use std::os::unix::fs::PermissionsExt as _;
 

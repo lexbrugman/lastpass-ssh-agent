@@ -27,9 +27,30 @@
 # Where it reaches: the scalar arithmetic of an ECDSA signature over a P-256
 # or P-384 key. ed25519 and RSA keys do not go through it.
 #
-# Mitigation: signing is gated on a human confirmation by default,
-# bounding samples to roughly one per dialog, and no key is cached, so the
-# private scalar exists only for the one operation.
+# Mitigation: no key is cached, so the private scalar exists only for the one
+# operation, and every signature is a fresh `lpass` round trip — a subprocess
+# whose own timing is far coarser than what the advisory describes. By
+# default signing is also gated on a human confirmation, bounding samples to
+# roughly one per dialog; that bound is gone for a key with confirmation off
+# and for a request answered from a remembered approval, which is a reason to
+# keep both away from a P-256 or P-384 key until this lifts.
+#
+# RUSTSEC-2026-0620 — a scalar multiplication on an attacker-chosen point
+# can come out wrong in the AVX-512 backend of `curve25519-dalek` before
+# 5.1.0. No 4.x release fixes it, and 4 is what ed25519-dalek 2 builds on,
+# which ssh-key 0.6 pins — the chain renovate.json describes. It lifts with
+# ssh-key 0.7, together with the exceptions above.
+#
+# Where it reaches: nowhere in a released binary. On 4.x that backend is
+# compiled only by a nightly toolchain, and releases are built with the
+# pinned stable one (`build-release.yml`); nightly builds the coverage run
+# and nothing that ships. Building a release with nightly is what would
+# make this live, on a CPU with AVX-512 IFMA.
+#
+# What it would cost there: the one attacker-chosen point this agent
+# multiplies is a host's ed25519 key, when a session binding is verified.
+# The advisory's worst case is a valid signature read as invalid, which
+# refuses the binding — the direction that fails closed.
 #
 # Every other advisory, present or future, remains a hard failure.
-ignore = ["RUSTSEC-2023-0071", "RUSTSEC-2026-0387"]
+ignore = ["RUSTSEC-2023-0071", "RUSTSEC-2026-0387", "RUSTSEC-2026-0620"]

@@ -11,8 +11,8 @@ use std::os::unix::io::AsRawFd as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use tokio::io::unix::AsyncFd;
 use tokio::io::Interest;
+use tokio::io::unix::AsyncFd;
 use zeroize::Zeroizing;
 
 use super::{Failure, Transport};
@@ -85,7 +85,7 @@ const MAX_ANSWER_BYTES: usize = 64;
 
 #[async_trait::async_trait]
 impl Transport for TtyTransport {
-    async fn ask_to_confirm(&self, message: &str) -> Result<bool, Failure> {
+    async fn ask_to_confirm(&self, message: &str, _caution: bool) -> Result<bool, Failure> {
         // One prompt at a time; see the type's documentation.
         let _one_at_a_time = self.serialize.lock().await;
         let prompt = format!("\n{message}\nAllow? (type 'yes' to approve, anything else denies): ");
@@ -255,8 +255,7 @@ impl Drop for TerminalMode {
         // a half-typed passphrase and run it as a command. This is the last
         // point that controls them.
         //
-        // Only when entry did not finish: after a completed line the queue
-        // holds type-ahead meant for whatever runs next.
+        // Only when entry did not finish; see `keep_queued_input`.
         //
         // Best effort: nothing useful follows a failure, and Drop must not
         // panic while a signature is being abandoned.
@@ -281,9 +280,6 @@ async fn read_line(
 ) -> std::io::Result<Option<Zeroizing<Vec<u8>>>> {
     let terminal = open(path)?;
 
-    // Anything typed before the prompt appeared was meant for something else.
-    // Left queued it would be read as the answer — and with echo off the user
-    // would never see that it had been.
     discard_pending_input(&terminal);
 
     // Declared *after* `terminal` on purpose: locals drop in reverse order, so
@@ -293,11 +289,8 @@ async fn read_line(
 
     write_all(&terminal, prompt.as_bytes()).await?;
 
-    // Allocated once, up front: growing this buffer would copy the bytes
-    // typed so far into a new allocation and free the old one unwiped,
-    // leaving fragments of a passphrase behind that zeroizing the final
-    // buffer cannot reach. The same buffer for a yes/no answer, which costs
-    // nothing and keeps one reader.
+    // Allocated once, up front; `MAX_PASSPHRASE_BYTES` says why. The same
+    // buffer for a yes/no answer, which costs nothing and keeps one reader.
     let mut line: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::with_capacity(max_bytes));
     let mut too_long = false;
     loop {
@@ -339,6 +332,7 @@ async fn read_line(
 mod tests {
     use super::*;
     use crate::testutil::open_pty;
+    use std::assert_matches;
     use std::fs::File;
     use std::time::Instant;
 
@@ -371,7 +365,7 @@ mod tests {
     /// longest of them needs sixty-odd round trips and is the first to feel a
     /// loaded machine. Tighten this and it flakes — around one run in ten with
     /// a second instrumented build alongside.
-    const UNHURRIED: Duration = Duration::from_secs(120);
+    const UNHURRIED: Duration = Duration::from_mins(2);
 
     /// Shared body for the yes/no cases, so each stays one line and still gets
     /// its own name and `cargo test` filter.
@@ -382,7 +376,7 @@ mod tests {
             answer_prompt(&mut master, CONFIRM_BANNER, &typed);
             master
         });
-        assert_eq!(transport.ask_to_confirm("question").await, expected);
+        assert_eq!(transport.ask_to_confirm("question", false).await, expected);
         drop(answer.await.unwrap());
     }
 
@@ -434,7 +428,7 @@ mod tests {
         let transport = TtyTransport::with_tty(slave_path, Duration::from_millis(200));
         let start = Instant::now();
         assert_eq!(
-            transport.ask_to_confirm("question").await,
+            transport.ask_to_confirm("question", false).await,
             Err(Failure::TimedOut)
         );
         // the deadline is honored in full: poll rounds its wait up, so an
@@ -456,7 +450,7 @@ mod tests {
 
         let transport = TtyTransport::with_tty(slave_path, Duration::from_millis(400));
         assert_eq!(
-            transport.ask_to_confirm("question").await,
+            transport.ask_to_confirm("question", false).await,
             Err(Failure::TimedOut),
             "stale input must not answer a later prompt"
         );
@@ -466,14 +460,14 @@ mod tests {
     async fn a_missing_terminal_is_unavailable_for_either_question() {
         let transport =
             TtyTransport::with_tty(PathBuf::from("/nonexistent/tty"), Duration::from_secs(1));
-        assert!(matches!(
-            transport.ask_to_confirm("question").await,
+        assert_matches!(
+            transport.ask_to_confirm("question", false).await,
             Err(Failure::Unavailable(_))
-        ));
-        assert!(matches!(
+        );
+        assert_matches!(
             transport.ask_for_secret("question").await,
             Err(Failure::Unavailable(_))
-        ));
+        );
     }
 
     #[tokio::test]
@@ -493,11 +487,11 @@ mod tests {
         let (a, b) = tokio::join!(
             {
                 let t = transport.clone();
-                async move { t.ask_to_confirm("question").await }
+                async move { t.ask_to_confirm("question", false).await }
             },
             {
                 let t = transport.clone();
-                async move { t.ask_to_confirm("question").await }
+                async move { t.ask_to_confirm("question", false).await }
             },
         );
         drop(responder.await.unwrap());
@@ -648,7 +642,7 @@ mod tests {
             answer_prompt(&mut master, CONFIRM_BANNER, b"yes\r");
             master
         });
-        assert_eq!(transport.ask_to_confirm("question").await, Ok(true));
+        assert_eq!(transport.ask_to_confirm("question", false).await, Ok(true));
         drop(typist.await.unwrap());
     }
 
@@ -744,10 +738,10 @@ mod tests {
         let path = dir.path().join("not-a-tty");
         std::fs::write(&path, b"").unwrap();
         let transport = TtyTransport::with_tty(path, Duration::from_secs(1));
-        assert!(matches!(
+        assert_matches!(
             transport.ask_for_secret("key").await,
             Err(Failure::Unavailable(_))
-        ));
+        );
     }
 
     #[tokio::test]
@@ -764,14 +758,14 @@ mod tests {
         assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
 
         let transport = TtyTransport::with_tty(path, Duration::from_secs(1));
-        assert!(matches!(
+        assert_matches!(
             transport.ask_for_secret("key").await,
             Err(Failure::Unavailable(_))
-        ));
-        assert!(matches!(
-            transport.ask_to_confirm("question").await,
+        );
+        assert_matches!(
+            transport.ask_to_confirm("question", false).await,
             Err(Failure::Unavailable(_))
-        ));
+        );
     }
 
     #[tokio::test]

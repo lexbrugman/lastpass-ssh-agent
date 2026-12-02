@@ -65,7 +65,7 @@ impl AskpassTransport {
 
 #[async_trait::async_trait]
 impl Transport for AskpassTransport {
-    async fn ask_to_confirm(&self, message: &str) -> Result<bool, Failure> {
+    async fn ask_to_confirm(&self, message: &str, _caution: bool) -> Result<bool, Failure> {
         let child = self.spawn(message, Mode::Confirm)?;
         let output = tokio::time::timeout(self.timeout, child.wait_with_output())
             .await
@@ -85,11 +85,10 @@ impl Transport for AskpassTransport {
         let mut child = self.spawn(message, Mode::Secret)?;
         let mut stdout_pipe = child.stdout.take().expect("stdout is piped");
 
-        // Read the answer into capped zeroizing storage rather than letting
-        // `wait_with_output` collect it: the helper is whatever program the
-        // config names, so its output is neither trusted to be small nor
-        // something to buffer in a plain growing Vec. A timeout that drops
-        // this future still wipes whatever had arrived.
+        // `read_secret` rather than `wait_with_output`, which would collect
+        // the answer in a plain growing Vec: the helper is whatever program
+        // the config names, so its output is not trusted to be small. A
+        // timeout that drops this future still wipes whatever had arrived.
         let io = async {
             let secret = super::read_secret(&mut stdout_pipe).await?;
             let status = super::reap(&mut child).await?;
@@ -119,7 +118,7 @@ impl Transport for AskpassTransport {
             tracing::info!(code = ?status.code(), "askpass helper returned no secret");
             return Ok(None);
         }
-        super::strip_line_ending(&mut secret);
+        crate::text::strip_line_ending(&mut secret);
         Ok(Some(secret))
     }
 }
@@ -128,6 +127,7 @@ impl Transport for AskpassTransport {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     fn helper(dir: &std::path::Path, body: &str) -> PathBuf {
         crate::testutil::write_script(dir, "askpass", body)
@@ -142,7 +142,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(
             transport(dir.path(), "exit 0")
-                .ask_to_confirm("question")
+                .ask_to_confirm("question", false)
                 .await,
             Ok(true)
         );
@@ -153,7 +153,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(
             transport(dir.path(), "exit 1")
-                .ask_to_confirm("question")
+                .ask_to_confirm("question", false)
                 .await,
             Ok(false)
         );
@@ -176,7 +176,7 @@ mod tests {
                 marker.display()
             ),
         );
-        t.ask_to_confirm("question").await.unwrap();
+        t.ask_to_confirm("question", false).await.unwrap();
         assert_eq!(std::fs::read_to_string(&marker).unwrap(), "[confirm]");
         t.ask_for_secret("key").await.unwrap();
         assert_eq!(std::fs::read_to_string(&marker).unwrap(), "[]");
@@ -190,7 +190,7 @@ mod tests {
             dir.path(),
             &format!("printf '%s' \"$1\" > {}; echo s", marker.display()),
         );
-        t.ask_to_confirm("approve this?").await.unwrap();
+        t.ask_to_confirm("approve this?", false).await.unwrap();
         assert_eq!(std::fs::read_to_string(&marker).unwrap(), "approve this?");
         t.ask_for_secret("unlock that").await.unwrap();
         assert_eq!(std::fs::read_to_string(&marker).unwrap(), "unlock that");
@@ -201,7 +201,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let t = AskpassTransport::new(helper(dir.path(), "sleep 30"), Duration::from_millis(200));
         let start = std::time::Instant::now();
-        assert_eq!(t.ask_to_confirm("question").await, Err(Failure::TimedOut));
+        assert_eq!(
+            t.ask_to_confirm("question", false).await,
+            Err(Failure::TimedOut)
+        );
         assert_eq!(t.ask_for_secret("key").await, Err(Failure::TimedOut));
         assert!(start.elapsed() < Duration::from_secs(5));
     }
@@ -212,14 +215,11 @@ mod tests {
             PathBuf::from("/nonexistent/askpass"),
             Duration::from_secs(5),
         );
-        assert!(matches!(
-            t.ask_to_confirm("question").await,
+        assert_matches!(
+            t.ask_to_confirm("question", false).await,
             Err(Failure::Unavailable(_))
-        ));
-        assert!(matches!(
-            t.ask_for_secret("key").await,
-            Err(Failure::Unavailable(_))
-        ));
+        );
+        assert_matches!(t.ask_for_secret("key").await, Err(Failure::Unavailable(_)));
     }
 
     /// Shared body for the answer-framing cases, so each stays one line and
