@@ -70,7 +70,7 @@
       "groupName": "secret-service and zbus"
     },
     {
-      "description": "The stable toolchain is pinned to one exact release in three places: the Dockerfile's base image, the dtolnay/rust-toolchain ref in the workflows, and rust-version in Cargo.toml (a per-version branch of that repository, which the github-actions manager cannot look up — the custom manager below reads it against the rust image tags instead). Grouped so a toolchain bump is one pull request that moves both, and the local gate and CI never run different compilers.",
+      "description": "The stable toolchain is pinned to one exact release in three places: the Dockerfile's base image, the default of the toolchain input in .github/actions/rust-toolchain, and rust-version in Cargo.toml. No manager reads the last two, so the custom manager below tracks them against the rust image tags. Grouped so a toolchain bump is one pull request that moves all three, and the local gate and CI never run different compilers.",
       "matchManagers": [
         "dockerfile",
         "docker-compose",
@@ -87,28 +87,18 @@
         "lastpass-ssh-agent-dev"
       ],
       "enabled": false
-    },
-    {
-      "description": "dtolnay/rust-toolchain is pinned to a per-version branch, not a release tag, so the github-actions manager has nothing to look up; the custom manager above tracks it.",
-      "matchManagers": [
-        "github-actions"
-      ],
-      "matchPackageNames": [
-        "dtolnay/rust-toolchain"
-      ],
-      "enabled": false
     }
   ],
   "customManagers": [
     {
       "customType": "regex",
-      "description": "The stable toolchain pin in the workflows and Cargo.toml's rust-version, versioned by the rust image's tags so they move with the Dockerfile.",
+      "description": "The stable toolchain CI installs and Cargo.toml's rust-version, versioned by the rust image's tags so they move with the Dockerfile.",
       "managerFilePatterns": [
-        "/^\\.github/workflows/.+\\.yml$/",
+        "/^\\.github/actions/rust-toolchain/action\\.yml$/",
         "/^Cargo\\.toml$/"
       ],
       "matchStrings": [
-        "dtolnay/rust-toolchain@(?<currentValue>\\d+\\.\\d+\\.\\d+)",
+        "default: (?<currentValue>\\d+\\.\\d+\\.\\d+)",
         "rust-version = \"(?<currentValue>\\d+\\.\\d+\\.\\d+)\""
       ],
       "depNameTemplate": "rust",
