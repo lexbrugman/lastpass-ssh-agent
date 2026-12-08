@@ -1,0 +1,37 @@
+name: Rust toolchain
+description: Installs a Rust toolchain with the runner's rustup and makes it the default.
+
+# rustup directly rather than a toolchain action: the version then only has to
+# exist at rust-lang, which is the one thing Renovate checks before proposing
+# it. An action referenced by version needs a matching ref in its own
+# repository as well, and a point release does not always get one.
+inputs:
+  toolchain:
+    description: The release to install. Defaults to the pinned stable.
+    # The release the dev image is built on (Dockerfile), so the gate here and
+    # the gate there run one compiler; Renovate moves both in one pull request.
+    default: 1.100.1
+  components:
+    description: Comma-separated rustup components to add.
+    default: ''
+  targets:
+    description: Comma-separated targets to add beside the host's.
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      # Through the environment, not interpolated into the script: an input is
+      # text, and text pasted into a script is code.
+      env:
+        TOOLCHAIN: ${{ inputs.toolchain }}
+        COMPONENTS: ${{ inputs.components }}
+        TARGETS: ${{ inputs.targets }}
+      run: |
+        set -- "$TOOLCHAIN" --profile minimal --no-self-update
+        if [ -n "$COMPONENTS" ]; then set -- "$@" --component "$COMPONENTS"; fi
+        if [ -n "$TARGETS" ]; then set -- "$@" --target "$TARGETS"; fi
+        rustup toolchain install "$@"
+        rustup default "$TOOLCHAIN"
+        rustc --version --verbose

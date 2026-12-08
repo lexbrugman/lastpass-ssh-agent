@@ -15,6 +15,8 @@ echo "== release archive"
 ./packaging/test-archive.sh
 echo "== release hand-off"
 ./packaging/test-verify-dist.sh
+echo "== release version"
+./packaging/test-next-version.sh
 echo "== homebrew formula generator"
 ./packaging/homebrew/test-generate-formula.sh
 echo "== tests (instrumented; 100% line+branch coverage required)"

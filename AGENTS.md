@@ -267,6 +267,8 @@ Four invariants hold it together, and each is load-bearing:
 - **`resolve-release.yml` is the only place that decides.** Nothing else tests
   the branch; every release job gates on `version != ''`. Adding a second
   `github.ref` check somewhere downstream is how the two get out of step.
+  Which number it picks is `packaging/next-version.sh`, in the gate
+  (`test-next-version.sh`) because it otherwise runs only when releasing.
 - **The tag is created by publishing the release**, not pushed. That is what
   keeps the built-in `GITHUB_TOKEN` sufficient: a token-pushed tag cannot
   trigger a workflow, so anything that needed a tag *event* would need a
